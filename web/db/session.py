@@ -135,6 +135,7 @@ def init_db():
                     ("users", "reset_token", "VARCHAR(128)"),
                     ("users", "reset_token_expires_at", "TIMESTAMP"),
                     ("users", "last_login_at", "TIMESTAMP"),
+                    ("api_keys", "last_used_at", "TIMESTAMP WITH TIME ZONE"),
                 ]:
                     try:
                         conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))

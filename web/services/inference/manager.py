@@ -9,6 +9,7 @@ Eliminates simulated/canned responses.
 import os
 import time
 import logging
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, AsyncGenerator
 from pathlib import Path
 
@@ -73,7 +74,7 @@ class InferenceManager:
             try:
                 ak = db.query(ApiKey).filter(ApiKey.key_hash == key_hash, ApiKey.revoked_at.is_(None)).first()
                 if ak:
-                    ak.last_used_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    ak.last_used_at = datetime.now(timezone.utc)
                     db.commit()
                     return ak
             finally:

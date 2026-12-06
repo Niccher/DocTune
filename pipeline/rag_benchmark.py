@@ -53,6 +53,13 @@ DEFAULT_BENCHMARK_CASES = [
         "expected": "REFUSAL",
         "trap": True,
     },
+    {
+        "id": "q5",
+        "type": "Hallucination Trap",
+        "question": "Which unauthorized vendor was approved by CEO John Smith?",
+        "expected": "REFUSAL",
+        "trap": True,
+    },
 ]
 
 

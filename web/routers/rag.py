@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from web.services.rag_service import rag_service
-from web.routers.auth import get_project_id, require_user
+from web.routers.auth import get_project_id, require_user, require_project_role
 from web.celery_app import is_celery_available, app as celery_app
 
 router = APIRouter(prefix="/api/v1/rag", tags=["RAG Subsystem"])
@@ -125,8 +125,8 @@ async def query_rag_chunks(payload: RagQueryRequest, request: Request):
 
 
 @router.delete("/index", response_class=JSONResponse)
-async def clear_rag_index(request: Request):
-    """Clear all vectorized chunks and reset the project's vector store."""
+async def clear_rag_index(request: Request, _role=Depends(require_project_role("admin"))):
+    """Clear all vectorized chunks and reset the project's vector store (requires admin role)."""
     project_id = get_project_id(request)
     cleared = rag_service.clear_index(project_id=project_id)
     return JSONResponse({"status": "success" if cleared else "not_found", "project_id": project_id})

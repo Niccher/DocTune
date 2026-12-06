@@ -8,10 +8,13 @@ Hugging Face token validation, directory checks, and webhook alerts.
 import os
 import json
 import logging
-from pathlib import Path
-from typing import Dict, Any, Tuple, List, Optional
+import socket
+import ipaddress
 import urllib.request
 import urllib.error
+import urllib.parse
+from pathlib import Path
+from typing import Dict, Any, Tuple, List, Optional
 
 from pipeline.common import PROJECT_ROOT, CONFIG_DIR, CONFIG_FILE
 from web.services.system_service import get_hardware_bounds
@@ -362,22 +365,50 @@ class ConfigService:
             return {"valid": False, "error": f"Connection error: {str(e)}"}
 
     def verify_and_create_paths(self, storage_paths: Dict[str, str] = None) -> Dict[str, Any]:
-        """Verify directories exist on disk and create them if absent."""
+        """Verify directories exist on disk and create them if absent, enforcing path confinement within PROJECT_ROOT."""
         if storage_paths is None:
             settings = self.get_settings()
             storage_paths = settings.get("storage_paths", {})
 
         results = {}
         for key, rel_path in storage_paths.items():
-            path = PROJECT_ROOT / rel_path
+            if not rel_path or not str(rel_path).strip():
+                results[key] = {
+                    "path": "",
+                    "exists": False,
+                    "created": False,
+                    "writable": False,
+                    "error": "Empty or invalid path specification",
+                }
+                continue
+
+            raw = Path(str(rel_path).strip())
+            if raw.is_absolute():
+                candidate = raw.resolve()
+            else:
+                candidate = (PROJECT_ROOT / raw).resolve()
+
+            if not candidate.is_relative_to(PROJECT_ROOT.resolve()):
+                results[key] = {
+                    "path": str(candidate),
+                    "exists": False,
+                    "created": False,
+                    "writable": False,
+                    "error": "Access denied: Path traversal outside project root is forbidden.",
+                }
+                continue
+
+            path = candidate
             created = False
             try:
                 if not path.exists():
                     path.mkdir(parents=True, exist_ok=True)
                     created = True
-                writable = path.is_dir() and Path(path / ".test_write").touch(exist_ok=True) is None
-                if (path / ".test_write").exists():
-                    (path / ".test_write").unlink()
+                test_file = path / ".test_write"
+                test_file.touch(exist_ok=True)
+                writable = path.is_dir() and test_file.exists()
+                if test_file.exists():
+                    test_file.unlink()
                 results[key] = {
                     "path": str(path),
                     "exists": True,
@@ -395,10 +426,41 @@ class ConfigService:
 
         return {"status": "ok", "paths": results}
 
+    @staticmethod
+    def is_safe_webhook_url(url: str) -> Tuple[bool, str]:
+        """Validate URL to prevent SSRF against private, loopback, or link-local network addresses."""
+        if not url or not url.strip():
+            return False, "Invalid or empty Webhook URL."
+        parsed = urllib.parse.urlparse(url.strip())
+        if parsed.scheme not in ("https", "http"):
+            return False, f"Unsupported URL scheme '{parsed.scheme}'. Only HTTP and HTTPS are allowed."
+        hostname = parsed.hostname
+        if not hostname:
+            return False, "Webhook URL must contain a valid hostname."
+
+        allow_internal = os.getenv("DOCTUNE_WEBHOOK_ALLOW_INTERNAL", "false").lower() in ("true", "1", "yes")
+        if allow_internal:
+            return True, ""
+
+        try:
+            addr_info = socket.getaddrinfo(hostname, None)
+            for item in addr_info:
+                ip_str = item[4][0]
+                ip = ipaddress.ip_address(ip_str)
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                    return False, f"Access to private, loopback, or link-local address {ip_str} is forbidden."
+        except socket.gaierror:
+            return False, f"Could not resolve webhook hostname '{hostname}'."
+        except Exception as e:
+            return False, f"Hostname resolution error: {str(e)}"
+
+        return True, ""
+
     def test_webhook(self, url: str) -> Dict[str, Any]:
-        """Send a test message ping to Slack or Discord webhook."""
-        if not url or not url.strip().startswith("http"):
-            return {"success": False, "error": "Invalid or empty Webhook URL"}
+        """Send a test message ping to Slack or Discord webhook with SSRF protection."""
+        is_safe, error_msg = self.is_safe_webhook_url(url)
+        if not is_safe:
+            return {"success": False, "error": error_msg}
 
         payload = json.dumps({"text": "🚀 *LLM Fine-Tuning Studio*: Webhook alert connection verified successfully!"}).encode("utf-8")
         req = urllib.request.Request(

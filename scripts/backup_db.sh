@@ -64,13 +64,16 @@ fi
 # 3. Optional S3 / MinIO upload
 if $S3_UPLOAD; then
     echo "Uploading backup to MinIO/S3..."
+    BACKUP_NAME=$(basename "$BACKUP_FILE")
     docker compose exec -T web python -c "
 from pathlib import Path
 from web.services.storage_service import storage_service
-backup_path = Path('$BACKUP_FILE')
+backup_path = Path('/app/data/backups/$BACKUP_NAME')
 if backup_path.exists():
     storage_service.upload_file(backup_path, storage_service.bucket_checkpoints, 'backups/' + backup_path.name)
     print('[OK] Uploaded to S3: backups/' + backup_path.name)
+else:
+    print('[FAIL] Backup file not found inside container: ' + str(backup_path))
 " 2>&1 || echo "[WARN] S3 backup upload skipped"
 fi
 

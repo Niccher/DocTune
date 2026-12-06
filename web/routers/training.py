@@ -23,6 +23,8 @@ from web.services.sweep_service import sweep_service
 from web.services.dataset_version_service import dataset_version_service
 from web.services.audit_service import audit_service
 from web.services.hf_model_service import hf_model_service
+from web.services.config_service import config_service
+from web.services.auth_service import auth_service
 from web.templates_config import templates
 from web.celery_app import is_celery_available, HAS_CELERY, app as celery_app
 from web.routers.auth import require_project_role, get_project_id
@@ -530,6 +532,19 @@ async def estimate_training_vram_api(request: Request):
 @router.websocket("/ws/stream")
 @router.websocket("/ws/training")
 async def websocket_stream_endpoint(websocket: WebSocket):
+    # Enforce authentication if auth is enabled
+    auth_cfg = config_service.get_auth_config()
+    if auth_cfg.get("enabled", False):
+        token = websocket.cookies.get("doctune_session") or websocket.query_params.get("token")
+        if not token:
+            auth_header = websocket.headers.get("authorization")
+            if auth_header and auth_header.startswith("Bearer "):
+                token = auth_header[7:].strip()
+        user_id = auth_service.verify_session_token(token) if token else None
+        if not user_id:
+            await websocket.close(code=4401, reason="Authentication required")
+            return
+
     await state.connect_ws(websocket)
     try:
         while True:

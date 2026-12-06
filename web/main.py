@@ -184,9 +184,8 @@ async def healthz_check():
     if SessionLocal:
         try:
             from sqlalchemy import text
-            db = SessionLocal()
-            db.execute(text("SELECT 1"))
-            db.close()
+            with SessionLocal() as db:
+                db.execute(text("SELECT 1"))
             components["database"] = {"status": "up"}
         except Exception as e:
             components["database"] = {"status": "down", "error": str(e)}

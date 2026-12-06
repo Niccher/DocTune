@@ -25,6 +25,7 @@ from web.db.models import Checkpoint
 
 from web.services.hf_model_service import hf_model_service
 from web.services.audit_service import audit_service
+from web.routers.auth import require_project_role
 
 router = APIRouter()
 
@@ -225,6 +226,7 @@ async def trigger_merge(
     adapter_dir: str = Form(...),
     export_dir: str = Form(...),
     model_id: str = Form("meta-llama/Meta-Llama-3-8B-Instruct"),
+    _role=Depends(require_project_role("operator")),
 ):
     if state.active_job is not None:
         return JSONResponse({"status": "error", "message": "Another job is already running"}, status_code=409)
@@ -420,6 +422,7 @@ async def export_one_click_api(
     model_dir: Optional[str] = Form(None),
     model_name: Optional[str] = Form(None),
     quantization: str = Form("q4_k_m"),
+    _role=Depends(require_project_role("operator")),
 ):
     """Automated single-click LoRA merge, GGUF quantization, and Ollama Modelfile packaging."""
     from web.services.export_service import export_service

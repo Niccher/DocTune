@@ -265,7 +265,7 @@ if HAS_CELERY and app:
                 cfg=cfg,
                 method=method,
                 callbacks=cb_list,
-                resume_from_checkpoint=resume_from,
+                resume_from_checkpoint=resume_ckpt,
                 job_id=job.id if job else None,
             )
 

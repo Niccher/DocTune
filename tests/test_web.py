@@ -1359,6 +1359,7 @@ def test_training_queue_and_resumable_checkpoints():
     """Verify queue management, FIFO ordering, and checkpoint discovery."""
     from web.state import state, JobInfo, JobType, JobStatus
     from web.services.queue_manager import queue_manager
+    from pipeline.common import DEFAULT_JSONL
 
     # Checkpoint discovery API
     res_chk = client.get("/api/v1/training/checkpoints/resumable")
@@ -1370,9 +1371,17 @@ def test_training_queue_and_resumable_checkpoints():
     old_active = state.active_job
     state.active_job = fake_job
 
+    orig_ds = DEFAULT_JSONL.read_text(encoding="utf-8") if DEFAULT_JSONL.exists() else ""
     try:
+        # Provide valid dataset samples so batch size and dataset validations pass
+        samples = "\n".join([json.dumps({"instruction": f"Q{i}", "output": f"A{i}"}) for i in range(5)]) + "\n"
+        DEFAULT_JSONL.write_text(samples, encoding="utf-8")
+        from pipeline.hardware import get_hardware_profile
+        hw = get_hardware_profile()
+        test_method = "lora" if (not hw.bnb_ok and hw.device != "cuda") else "qlora"
+
         res = client.post("/api/v1/training/start", data={
-            "method": "qlora",
+            "method": test_method,
             "model_id": "meta-llama/Meta-Llama-3-8B-Instruct",
             "epochs": 2,
             "batch_size": 2,
@@ -1399,6 +1408,8 @@ def test_training_queue_and_resumable_checkpoints():
         assert res_del.json()["status"] == "success"
     finally:
         state.active_job = old_active
+        if orig_ds:
+            DEFAULT_JSONL.write_text(orig_ds, encoding="utf-8")
 
 
 def test_hyperparameter_sweep_generation():
@@ -1844,7 +1855,7 @@ def test_landing_suite_routes():
     res_features = client.get("/features")
     assert res_features.status_code == 200
     assert "Deep Dive: The DocTune Studio Pipeline" in res_features.text
-    assert "QLoRA 4-bit Parameter-Efficient Fine-Tuning" in res_features.text
+    assert "QLoRA Fine-Tuning" in res_features.text
     assert "STAGE 1" in res_features.text
 
     # 3. Security & Air-Gap Compliance

@@ -7,7 +7,7 @@ settings persistence, credential verification, and path creation.
 
 from pathlib import Path
 from typing import Dict, Any
-from fastapi import APIRouter, Request, HTTPException
+from fastapi import APIRouter, Request, HTTPException, Depends
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 
 from pipeline.common import PROJECT_ROOT, CONFIG_FILE
@@ -16,8 +16,9 @@ from web.services.system_service import get_hardware_bounds
 from web.services.teacher_service import teacher_service
 from web.services.audit_service import audit_service
 from web.templates_config import templates
+from web.routers.auth import require_site_admin
 
-router = APIRouter(tags=["admin"])
+router = APIRouter(tags=["admin"], dependencies=[Depends(require_site_admin)])
 
 
 

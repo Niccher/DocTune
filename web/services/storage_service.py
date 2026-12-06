@@ -99,9 +99,13 @@ class StorageService:
                 return False
         else:
             # Local filesystem fallback
-            target_dir = PROJECT_ROOT / ".storage" / bucket
+            target_dir = (PROJECT_ROOT / ".storage" / bucket).resolve()
             target_dir.mkdir(parents=True, exist_ok=True)
-            target_path = target_dir / s3_key
+            clean_key = Path(s3_key).as_posix().lstrip("/\\")
+            target_path = (target_dir / clean_key).resolve()
+            if not target_path.is_relative_to(target_dir):
+                logger.error("Path traversal rejected for storage key: %s", s3_key)
+                return False
             target_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(local_path, target_path)
             return True
@@ -119,7 +123,12 @@ class StorageService:
                 return False
         else:
             # Local filesystem fallback
-            source_path = PROJECT_ROOT / ".storage" / bucket / s3_key
+            source_dir = (PROJECT_ROOT / ".storage" / bucket).resolve()
+            clean_key = Path(s3_key).as_posix().lstrip("/\\")
+            source_path = (source_dir / clean_key).resolve()
+            if not source_path.is_relative_to(source_dir):
+                logger.error("Path traversal rejected for storage key: %s", s3_key)
+                return False
             if source_path.exists():
                 shutil.copy2(source_path, local_path)
                 return True
@@ -180,7 +189,12 @@ class StorageService:
                 logger.error("Failed to delete S3 object %s/%s: %s", bucket, s3_key, e)
                 return False
         else:
-            target_path = PROJECT_ROOT / ".storage" / bucket / s3_key
+            source_dir = (PROJECT_ROOT / ".storage" / bucket).resolve()
+            clean_key = Path(s3_key).as_posix().lstrip("/\\")
+            target_path = (source_dir / clean_key).resolve()
+            if not target_path.is_relative_to(source_dir):
+                logger.error("Path traversal rejected for storage key: %s", s3_key)
+                return False
             if target_path.exists():
                 try:
                     target_path.unlink()
@@ -207,7 +221,12 @@ class StorageService:
                 logger.error("Failed to delete S3 prefix %s/%s: %s", bucket, prefix, e)
                 return False
         else:
-            target_dir = PROJECT_ROOT / ".storage" / bucket / prefix
+            source_dir = (PROJECT_ROOT / ".storage" / bucket).resolve()
+            clean_prefix = Path(prefix).as_posix().lstrip("/\\")
+            target_dir = (source_dir / clean_prefix).resolve()
+            if not target_dir.is_relative_to(source_dir):
+                logger.error("Path traversal rejected for storage prefix: %s", prefix)
+                return False
             if target_dir.exists():
                 try:
                     shutil.rmtree(target_dir)

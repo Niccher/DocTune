@@ -167,9 +167,11 @@ def run_conversion(
     with open(run_script_path, "w", encoding="utf-8") as f:
         f.write(f"""#!/usr/bin/env bash
 # Deploy {model_name} to local Ollama
+set -euo pipefail
+
 cd "$(dirname "$0")"
 echo "Creating Ollama model '{model_name}' from Modelfile..."
-ollama create {model_name} -f Modelfile
+ollama create "{model_name}" -f Modelfile
 echo "Done! Run model with: ollama run {model_name}"
 """)
     run_script_path.chmod(0o755)

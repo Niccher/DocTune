@@ -10,6 +10,7 @@ import json
 import time
 import argparse
 import logging
+import threading
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -290,7 +291,8 @@ Document excerpt:
 def process_one_file(file_path: Path, client: OpenAI, model: str,
                      output_file: Path, max_chunks: int,
                      chunk_size: int, overlap: int,
-                     redact_pii: bool = True, pii_mode: str = "placeholder") -> tuple:
+                     redact_pii: bool = True, pii_mode: str = "placeholder",
+                     write_lock: Optional[threading.Lock] = None) -> tuple:
     t_start = time.time()
     text = extract_text(file_path)
     if not text:
@@ -323,9 +325,15 @@ def process_one_file(file_path: Path, client: OpenAI, model: str,
     for chunk in chunks:
         records, err = synthesize_qa(client, model, chunk)
         if records:
-            with open(output_file, "a", encoding="utf-8") as f:
-                for record in records:
-                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if write_lock:
+                with write_lock:
+                    with open(output_file, "a", encoding="utf-8") as f:
+                        for record in records:
+                            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            else:
+                with open(output_file, "a", encoding="utf-8") as f:
+                    for record in records:
+                        f.write(json.dumps(record, ensure_ascii=False) + "\n")
             written += len(records)
         elif err:
             last_err = err
@@ -454,12 +462,13 @@ def run_preparation(docs_dir: Path = RAW_DOCS_DIR,
     total_pairs = 0
     pii_files_audit = []
     pii_aggregate_counts = {}
+    file_write_lock = threading.Lock()
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {
             executor.submit(
                 process_one_file, f, client, teacher_model, output_file,
-                max_chunks, chunk_size, overlap, redact_pii, pii_mode
+                max_chunks, chunk_size, overlap, redact_pii, pii_mode, file_write_lock
             ): f for f in all_files
         }
         for future in as_completed(futures):
@@ -495,7 +504,7 @@ def run_preparation(docs_dir: Path = RAW_DOCS_DIR,
     }
     try:
         with open(pii_audit_file, "w", encoding="utf-8") as pf:
-            json.dump(pii_summary, pf, indent=2)
+            json.dump(pii_summary, pf, indent=2, default=str)
         from web.services.storage_service import storage_service
         storage_service.upload_file(pii_audit_file, storage_service.bucket_datasets, "pii_audits/latest.json")
     except Exception as ex:

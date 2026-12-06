@@ -1,3 +1,4 @@
+import json
 import time
 import random
 import logging
@@ -39,13 +40,12 @@ async def playground_view(request: Request):
     # Also include any checkpoints registered in PostgreSQL that exist on disk
     if SessionLocal:
         try:
-            db = SessionLocal()
-            ckpts = db.query(Checkpoint).all()
-            for c in ckpts:
-                p = Path(c.disk_path) if c.disk_path else None
-                if p and p.exists() and not any(a["path"] == str(p) for a in available_adapters):
-                    available_adapters.append({"name": c.name, "path": str(p)})
-            db.close()
+            with SessionLocal() as db:
+                ckpts = db.query(Checkpoint).all()
+                for c in ckpts:
+                    p = Path(c.disk_path) if c.disk_path else None
+                    if p and p.exists() and not any(a["path"] == str(p) for a in available_adapters):
+                        available_adapters.append({"name": c.name, "path": str(p)})
         except Exception:
             pass
 
@@ -173,19 +173,18 @@ async def playground_chat(
     # Save prompt interaction to PostgreSQL if available
     if SessionLocal:
         try:
-            db = SessionLocal()
-            log_entry = PlaygroundLog(
-                id=log_id,
-                prompt=prompt,
-                base_model_response=base_resp,
-                tuned_model_response=tuned_resp,
-                model_name=tuned_model_id,
-                latency_ms=latency_ms,
-                notes=json.dumps({"blind_ab": bool(blind_ab), "swapped": swap, "rag_enabled": bool(rag_enabled)}),
-            )
-            db.add(log_entry)
-            db.commit()
-            db.close()
+            with SessionLocal() as db:
+                log_entry = PlaygroundLog(
+                    id=log_id,
+                    prompt=prompt,
+                    base_model_response=base_resp,
+                    tuned_model_response=tuned_resp,
+                    model_name=tuned_model_id,
+                    latency_ms=latency_ms,
+                    notes=json.dumps({"blind_ab": bool(blind_ab), "swapped": swap, "rag_enabled": bool(rag_enabled)}),
+                )
+                db.add(log_entry)
+                db.commit()
         except Exception:
             pass
 
@@ -459,22 +458,21 @@ async def start_dpo_training(
 
     # Persist Run entry in PostgreSQL
     try:
-        db = SessionLocal() if SessionLocal else None
-        if db:
-            run_rec = Run(
-                id=run_id,
-                job_type=JobType.TRAINING_DPO.value,
-                method="DPO",
-                model_id=model_id,
-                epochs=epochs,
-                learning_rate=learning_rate,
-                dataset_path=str(dataset_path),
-                status="RUNNING",
-                mode="celery" if is_celery else "subprocess",
-            )
-            db.add(run_rec)
-            db.commit()
-            db.close()
+        if SessionLocal:
+            with SessionLocal() as db:
+                run_rec = Run(
+                    id=run_id,
+                    job_type=JobType.TRAINING_DPO.value,
+                    method="DPO",
+                    model_id=model_id,
+                    epochs=epochs,
+                    learning_rate=learning_rate,
+                    dataset_path=str(dataset_path),
+                    status="RUNNING",
+                    mode="celery" if is_celery else "subprocess",
+                )
+                db.add(run_rec)
+                db.commit()
     except Exception:
         pass
 

@@ -5,6 +5,8 @@ Side-by-side run comparison studio.
 Overlays multi-series training loss curves and benchmarks hyperparameter performance.
 """
 
+import time
+import uuid
 import logging
 from typing import List, Optional, Dict, Any
 from pathlib import Path

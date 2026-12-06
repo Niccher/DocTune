@@ -33,7 +33,15 @@ class PipelineLogStreamer {
       }
     };
 
-    this.ws.onclose = () => {
+    this.ws.onclose = (event) => {
+      if (event.code === 4401) {
+        console.error('[WS] Unauthorized: Session expired or invalid authentication.');
+        return;
+      }
+      if (event.code === 1000) {
+        console.log('[WS] Connection closed cleanly.');
+        return;
+      }
       console.warn('[WS] Stream closed, reconnecting in 3s...');
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = setTimeout(() => this.connect(), 3000);
@@ -60,20 +68,24 @@ class PipelineLogStreamer {
   appendLine(line) {
     const term = document.getElementById(this.terminalId);
     if (!term) return;
-    term.innerText += line + '\n';
+    term.appendChild(document.createTextNode(line + '\n'));
+    // Cap lines if exceeding maxLines to prevent DOM memory bloat
+    if (term.childNodes.length > this.maxLines) {
+      term.removeChild(term.firstChild);
+    }
     term.scrollTop = term.scrollHeight;
   }
 
   setLines(lines) {
     const term = document.getElementById(this.terminalId);
     if (!term) return;
-    term.innerText = lines.join('\n') + '\n';
+    term.textContent = lines.join('\n') + '\n';
     term.scrollTop = term.scrollHeight;
   }
 
   clear() {
     const term = document.getElementById(this.terminalId);
-    if (term) term.innerText = '';
+    if (term) term.textContent = '';
   }
 }
 

@@ -9,11 +9,14 @@ import time
 import json
 import shutil
 import hashlib
+import logging
 from typing import List, Optional
 from pathlib import Path
 from fastapi import APIRouter, Request, UploadFile, File, Form, Query, Depends
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, FileResponse
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger("doctune.data_prep")
 
 from pipeline.common import PROJECT_ROOT, RAW_DOCS_DIR, DEFAULT_JSONL
 from web.state import state, JobType
@@ -493,7 +496,7 @@ async def delete_document(request: Request, filename: Optional[str] = Form(None)
         status="SUCCESS",
     )
     return JSONResponse({
-        "status": "success",
+        "status": "deleted",
         "deleted": True,
         "filename": base_name,
         "message": f"Successfully deleted {base_name}",

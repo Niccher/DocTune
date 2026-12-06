@@ -69,17 +69,16 @@ class ExportService:
                 from web.db.session import SessionLocal
                 from web.db.models import Checkpoint
                 if SessionLocal:
-                    db = SessionLocal()
-                    ckpt = db.query(Checkpoint).filter(Checkpoint.id == checkpoint_id).first()
-                    if ckpt and ckpt.disk_path:
-                        p = Path(ckpt.disk_path)
-                        if p.exists():
-                            source_dir = p
-                            if (p / "adapter_config.json").exists():
-                                is_adapter = True
-                            if ckpt.base_model:
-                                base_model_id = ckpt.base_model
-                    db.close()
+                    with SessionLocal() as db:
+                        ckpt = db.query(Checkpoint).filter(Checkpoint.id == checkpoint_id).first()
+                        if ckpt and ckpt.disk_path:
+                            p = Path(ckpt.disk_path)
+                            if p.exists():
+                                source_dir = p
+                                if (p / "adapter_config.json").exists():
+                                    is_adapter = True
+                                if ckpt.base_model:
+                                    base_model_id = ckpt.base_model
             except Exception as e:
                 logger.debug("Database checkpoint lookup failed: %s", e)
 

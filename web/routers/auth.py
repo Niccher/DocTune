@@ -35,7 +35,7 @@ def require_user(request: Request) -> User:
     """Enforce that the request is made by an active authenticated user."""
     auth_cfg = config_service.get_auth_config()
     if not auth_cfg.get("enabled", False):
-        return User(id="usr_default", username="admin", email="admin@doctune.local", role="admin", is_active=True)
+        return User(id=1, username="admin", email="admin@doctune.local", role="admin", is_active=True)
     user = getattr(request.state, "user", None)
     if not user:
         raise HTTPException(

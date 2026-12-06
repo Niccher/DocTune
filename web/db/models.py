@@ -119,6 +119,7 @@ class ApiKey(Base):
     role = Column(String(32), default="operator", nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=True)
     revoked_at = Column(DateTime(timezone=True), nullable=True)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=now_utc, nullable=False)
 
     @property

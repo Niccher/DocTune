@@ -64,7 +64,7 @@ class AuthService:
 
     def validate_startup_security(self):
         """Refuse to start or emit critical warning if SECRET_KEY is insecure in production."""
-        env = os.environ.get("DOCTUNE_ENV", "development").lower()
+        env = (os.environ.get("DOCTUNE_ENV") or os.environ.get("ENVIRONMENT") or "development").lower()
         key = os.environ.get("SECRET_KEY") or os.environ.get("AUTH_SECRET_KEY")
         if env == "production":
             if not key or key.strip() == "" or key.strip() == DEFAULT_SECRET or "change-this" in key.lower():
@@ -98,6 +98,12 @@ class AuthService:
         """
         Generate a cryptographically secure 256-bit token, store its SHA-256 hash
         in the sessions table with metadata, and return the client cookie token.
+
+        Design decision (Split Token Pattern):
+        We split the cookie into `session_id.raw_secret`. The database stores only
+        SHA-256(raw_secret). Even if a database snapshot is leaked, active session
+        cookies cannot be forged or hijacked. The `session_id` enables O(1) indexed
+        database lookups to prevent full-table scans during authentication.
         """
         raw_secret = secrets.token_urlsafe(32)
         token_hash = hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()

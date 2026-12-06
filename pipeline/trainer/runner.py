@@ -68,8 +68,15 @@ def run_training(
     if not HAS_ML or SFTTrainer is None:
         raise ImportError("Machine learning libraries (torch, transformers, peft, trl) are required.")
 
+    # Invariant: Hardware profile probe must precede model loading to dynamically tier
+    # precision (bfloat16 vs float16), optimizer (paged_adamw_8bit vs adamw_torch),
+    # and gradient accumulation steps based on detected GPU VRAM headroom.
     hw = get_hardware_profile()
     run_id = cfg.run_id or f"run_{method.lower()}_{int(time.time())}"
+
+    # Invariant: Each run writes to an isolated directory tree under artifacts/runs/<run_id>/adapter.
+    # This prevents parallel runs from clobbering weights, enables atomic S3 sync, and preserves
+    # historical checkpoints for rollbacks and comparative evaluation.
     run_artifacts_dir = cfg.output_dir or get_run_artifacts_dir(run_id)
     output_dir = run_artifacts_dir / "adapter"
     output_dir.mkdir(parents=True, exist_ok=True)

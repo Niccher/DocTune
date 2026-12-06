@@ -127,8 +127,28 @@ class AuditService:
         db: Optional[Session] = None,
     ) -> Optional[int]:
         """
-        Record an operational event in the audit trail.
-        Never raises exceptions to callers; non-blocking and fault-tolerant.
+        Record an immutable operational audit event.
+
+        Args:
+            action: High-level action identifier (e.g. CONFIG_UPDATE, RUN_START, DOC_UPLOAD).
+            resource_type: Target resource category (e.g. config, run, document, dataset).
+            resource_id: Identifier of the affected resource.
+            request: Optional FastAPI Request object to automatically extract actor & telemetry context.
+            actor_ip: Client IP address override.
+            actor_name: Username or operator label override.
+            actor_user_id: User database primary key override.
+            status: Execution outcome ("SUCCESS", "FAILED", "ERROR", "RUNNING", "QUEUED").
+            severity: Event severity level ("INFO", "WARNING", "CRITICAL").
+            request_id: Correlated request trace ID.
+            request_method: HTTP verb (GET, POST, etc.).
+            endpoint: Request path.
+            user_agent: Client user-agent string.
+            duration_ms: Operational duration in milliseconds.
+            details: Contextual payload (dictionary or string) serialized to JSON.
+            db: Optional active SQLAlchemy session.
+
+        Returns:
+            The integer primary key ID of the created AuditLog record, or None if logging failed or DB is disabled.
         """
         if not HAS_SQLALCHEMY or not SessionLocal:
             return None
@@ -240,6 +260,27 @@ class AuditService:
         finally:
             if close_session and db:
                 db.close()
+
+    def log_action(
+        self,
+        action: str,
+        actor_name: Optional[str] = None,
+        details: Optional[Union[Dict[str, Any], str]] = None,
+        resource_type: str = "dataset",
+        resource_id: Optional[str] = None,
+        status: str = "SUCCESS",
+        **kwargs,
+    ) -> Optional[int]:
+        """Convenience wrapper mapping action-based telemetry calls to core log()."""
+        return self.log(
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            actor_name=actor_name,
+            details=details,
+            status=status,
+            **kwargs,
+        )
 
     def list_logs(
         self,

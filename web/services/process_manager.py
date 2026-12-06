@@ -141,10 +141,9 @@ class ProcessManager:
                             from web.db.session import SessionLocal
                             from web.db.models import MetricPoint
                             if SessionLocal:
-                                db_m = SessionLocal()
-                                db_m.add(MetricPoint(run_id=run_id, step=step_val, epoch=epoch_val, loss=loss_val))
-                                db_m.commit()
-                                db_m.close()
+                                with SessionLocal() as db_m:
+                                    db_m.add(MetricPoint(run_id=run_id, step=step_val, epoch=epoch_val, loss=loss_val))
+                                    db_m.commit()
                         except Exception:
                             pass
 
@@ -160,74 +159,79 @@ class ProcessManager:
                     from web.db.session import SessionLocal
                     from web.db.models import Run, Checkpoint, now_utc
                     if SessionLocal:
-                        db_r = SessionLocal()
-                        run_rec = db_r.query(Run).filter(Run.id == run_id).first()
-                        if run_rec:
-                            run_rec.completed_at = now_utc()
-                            if run_rec.started_at:
-                                st = run_rec.started_at
-                                ct = run_rec.completed_at
-                                if st.tzinfo is None and ct.tzinfo is not None:
-                                    st = st.replace(tzinfo=timezone.utc)
-                                elif st.tzinfo is not None and ct.tzinfo is None:
-                                    ct = ct.replace(tzinfo=timezone.utc)
-                                run_rec.duration_sec = round((ct - st).total_seconds(), 1)
-                            if state.loss_history:
-                                run_rec.final_loss = state.loss_history[-1]["loss"]
+                        with SessionLocal() as db_r:
+                            run_rec = db_r.query(Run).filter(Run.id == run_id).first()
+                            if run_rec:
+                                run_rec.completed_at = now_utc()
+                                if run_rec.started_at:
+                                    st = run_rec.started_at
+                                    ct = run_rec.completed_at
+                                    if st.tzinfo is None and ct.tzinfo is not None:
+                                        st = st.replace(tzinfo=timezone.utc)
+                                    elif st.tzinfo is not None and ct.tzinfo is None:
+                                        ct = ct.replace(tzinfo=timezone.utc)
+                                    run_rec.duration_sec = round((ct - st).total_seconds(), 1)
+                                if state.loss_history:
+                                    run_rec.final_loss = state.loss_history[-1]["loss"]
 
-                            if returncode == 0:
-                                run_rec.status = "COMPLETED"
-                                method = state.active_job.metadata.get("method")
-                                if method:
-                                    out_dir = PROJECT_ROOT / f"output_{method.lower()}"
-                                    if out_dir.exists():
-                                        from web.services.storage_service import storage_service
-                                        storage_service.upload_dir(out_dir, storage_service.bucket_checkpoints, s3_prefix=run_id)
-                                        sz = round(sum(f.stat().st_size for f in out_dir.glob("*") if f.is_file()) / (1024 * 1024), 2)
+                                if returncode == 0:
+                                    run_rec.status = "COMPLETED"
+                                    method = state.active_job.metadata.get("method")
+                                    if method:
+                                        candidate_dirs = [
+                                            PROJECT_ROOT / "artifacts" / "runs" / run_id / "adapter",
+                                            PROJECT_ROOT / "artifacts" / "runs" / run_id,
+                                            PROJECT_ROOT / f"output_{method.lower()}" / "adapter",
+                                            PROJECT_ROOT / f"output_{method.lower()}",
+                                        ]
+                                        out_dir = next((d for d in candidate_dirs if d.exists()), None)
+                                        if out_dir:
+                                            from web.services.storage_service import storage_service
+                                            storage_service.upload_dir(out_dir, storage_service.bucket_checkpoints, s3_prefix=run_id)
+                                            sz = round(sum(f.stat().st_size for f in out_dir.rglob("*") if f.is_file()) / (1024 * 1024), 2)
+                                            db_r.add(Checkpoint(
+                                                id=f"ckpt_{run_id}",
+                                                run_id=run_id,
+                                                name=f"{run_rec.model_id.split('/')[-1]}-{method.upper()}",
+                                                adapter_type=method.lower(),
+                                                base_model=run_rec.model_id,
+                                                disk_path=str(out_dir),
+                                                s3_bucket=storage_service.bucket_checkpoints,
+                                                s3_key=run_id,
+                                                size_mb=sz,
+                                            ))
+                                    elif state.active_job.job_type == JobType.MERGING:
+                                        export_dir_str = state.active_job.metadata.get("export_dir", "output_merged")
+                                        export_path = Path(export_dir_str)
+                                        if not export_path.is_absolute():
+                                            export_path = PROJECT_ROOT / export_dir_str
+                                        if export_path.exists():
+                                            from web.services.storage_service import storage_service
+                                            storage_service.upload_dir(export_path, storage_service.bucket_merged, s3_prefix=f"merged_{run_id}")
+                                        sz = round(sum(f.stat().st_size for f in export_path.glob("*") if f.is_file()) / (1024 * 1024), 2) if export_path.exists() else 0.0
                                         db_r.add(Checkpoint(
                                             id=f"ckpt_{run_id}",
                                             run_id=run_id,
-                                            name=f"{run_rec.model_id.split('/')[-1]}-{method.upper()}",
-                                            adapter_type=method.lower(),
-                                            base_model=run_rec.model_id,
-                                            disk_path=str(out_dir),
-                                            s3_bucket=storage_service.bucket_checkpoints,
-                                            s3_key=run_id,
+                                            name=f"merged-{export_path.name}",
+                                            adapter_type="merged",
+                                            base_model=run_rec.model_id if run_rec else "base",
+                                            disk_path=str(export_path),
+                                            s3_bucket=storage_service.bucket_merged,
+                                            s3_key=f"merged_{run_id}",
                                             size_mb=sz,
                                         ))
-                                elif state.active_job.job_type == JobType.MERGING:
-                                    export_dir_str = state.active_job.metadata.get("export_dir", "output_merged")
-                                    export_path = Path(export_dir_str)
-                                    if not export_path.is_absolute():
-                                        export_path = PROJECT_ROOT / export_dir_str
-                                    if export_path.exists():
+                                    elif state.active_job.job_type == JobType.DATA_PREP:
+                                        from pipeline.common import DEFAULT_JSONL
                                         from web.services.storage_service import storage_service
-                                        storage_service.upload_dir(export_path, storage_service.bucket_merged, s3_prefix=f"merged_{run_id}")
-                                    sz = round(sum(f.stat().st_size for f in export_path.glob("*") if f.is_file()) / (1024 * 1024), 2) if export_path.exists() else 0.0
-                                    db_r.add(Checkpoint(
-                                        id=f"ckpt_{run_id}",
-                                        run_id=run_id,
-                                        name=f"merged-{export_path.name}",
-                                        adapter_type="merged",
-                                        base_model=run_rec.model_id if run_rec else "base",
-                                        disk_path=str(export_path),
-                                        s3_bucket=storage_service.bucket_merged,
-                                        s3_key=f"merged_{run_id}",
-                                        size_mb=sz,
-                                    ))
-                                elif state.active_job.job_type == JobType.DATA_PREP:
-                                    from pipeline.common import DEFAULT_JSONL
-                                    from web.services.storage_service import storage_service
-                                    if DEFAULT_JSONL.exists():
-                                        storage_service.upload_file(DEFAULT_JSONL, storage_service.bucket_datasets, "private_docs.jsonl")
+                                        if DEFAULT_JSONL.exists():
+                                            storage_service.upload_file(DEFAULT_JSONL, storage_service.bucket_datasets, "private_docs.jsonl")
 
-                            elif returncode == -signal.SIGINT or returncode == -signal.SIGTERM:
-                                run_rec.status = "ABORTED"
-                            else:
-                                run_rec.status = "FAILED"
-                                run_rec.error_message = f"Process exited with code {returncode}"
-                            db_r.commit()
-                        db_r.close()
+                                elif returncode == -signal.SIGINT or returncode == -signal.SIGTERM:
+                                    run_rec.status = "ABORTED"
+                                else:
+                                    run_rec.status = "FAILED"
+                                    run_rec.error_message = f"Process exited with code {returncode}"
+                                db_r.commit()
                 except Exception:
                     pass
 
