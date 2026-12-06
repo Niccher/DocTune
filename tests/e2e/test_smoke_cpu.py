@@ -23,13 +23,13 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from web.services.data.importer import DatasetImporter
-from web.services.data.validator import DatasetValidator
-from pipeline.hardware import detect_hardware
-from pipeline.estimator import estimate_vram_and_feasibility
-from pipeline.eval.dataset_100 import BENCHMARK_100_SAMPLES
-from pipeline.eval.harness import EvaluationHarness, extract_choice_answer
-from web.services.inference.llamacpp_backend import LlamaCppBackend
+from doctune.services.data.importer import DatasetImporter
+from doctune.services.data.validator import DatasetValidator
+from doctune.pipeline.hardware import detect_hardware
+from doctune.pipeline.estimator import estimate_vram_and_feasibility
+from doctune.pipeline.eval.dataset_100 import BENCHMARK_100_SAMPLES
+from doctune.pipeline.eval.harness import EvaluationHarness, extract_choice_answer
+from doctune.services.inference.llamacpp_backend import LlamaCppBackend
 
 
 def test_e2e_data_pipeline(tmp_path):

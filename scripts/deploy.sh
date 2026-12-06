@@ -458,7 +458,7 @@ if $PG_HEALTHY; then
         && log "Database schema migrated to head via Alembic (versioned migrations applied)" \
         || {
             warn "Alembic upgrade notice; attempting init_db declarative fallback..."
-            docker compose exec -T web python -c "from web.db.session import init_db; init_db()" 2>&1 \
+            docker compose exec -T web python -c "from doctune.db.session import init_db; init_db()" 2>&1 \
                 && log "Database schema verified and tables created" || warn "Database init completed with notices"
         }
 else
@@ -467,7 +467,7 @@ fi
 
 # ── 9. Verify MinIO S3 Bucket Provisioning ─────────────────────
 section "9. Verifying MinIO S3 Bucket Provisioning"
-docker compose exec -T web python -c "from web.services.storage_service import storage_service; storage_service.ensure_buckets_exist()" 2>&1 | sed 's/^/   /' || true
+docker compose exec -T web python -c "from doctune.services.storage_service import storage_service; storage_service.ensure_buckets_exist()" 2>&1 | sed 's/^/   /' || true
 log "MinIO storage buckets verified (doc-tune-raw-docs, doc-tune-datasets, doc-tune-checkpoints, doc-tune-merged-models)"
 
 # ── 10. Wait for WebApp Studio Readiness (:80) ────────────────
@@ -489,7 +489,7 @@ $WEB_READY || { echo ""; warn "Web server did not respond within timeout. Check:
 
 # ── 11. Container Permissions & Directory Enforcement ──────────
 section "11. Enforcing Working Directory Permissions"
-docker compose exec -T web sh -c "mkdir -p /app/raw_documents /app/.scratch /app/config /app/data /app/data/datasets && chmod -R 750 /app/raw_documents /app/.scratch /app/data" 2>&1 \
+docker compose exec -T web sh -c "mkdir -p /app/var/config /app/var/db /app/var/raw_documents /app/var/datasets /app/var/vectorstore /app/var/runs /app/var/outputs /app/var/storage /app/var/scratch && chmod -R 750 /app/var" 2>&1 \
     && log "Working and scratch directory permissions enforced" || true
 
 # ── 12. Housekeeping, Docker Storage & Cache Clearing ─────────

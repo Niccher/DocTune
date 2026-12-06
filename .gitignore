@@ -46,14 +46,9 @@ runs/
 .runs/
 wandb/
 
-# Raw documents, datasets, vector stores & local state
+# Legacy raw documents, datasets, vector stores & local state
 raw_documents/
-data/datasets/*.jsonl
-data/datasets/manifest.json
-data/private_docs.jsonl
-data/preference_pairs.jsonl
-data/vectorstore/
-!data/datasets/.gitkeep
+data/
 .scratch/
 .storage/
 .doctune/

@@ -79,7 +79,7 @@ services:
   web:
     build:
       context: .
-      dockerfile: Dockerfile.web
+      dockerfile: docker/web.Dockerfile
     image: doctune-web:latest
     container_name: doctune-web
     restart: unless-stopped
@@ -96,21 +96,18 @@ services:
       - .env
     environment:
       - PORT=80
+      - DOCTUNE_ROOT=/app
+      - DOCTUNE_DATA_DIR=/app/var
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:-doctune_secure_password_2026}@postgres:5432/${POSTGRES_DB:-doctune_studio}
       - DATABASE_URL_SYNC=postgresql+psycopg2://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:-doctune_secure_password_2026}@postgres:5432/${POSTGRES_DB:-doctune_studio}
       - REDIS_URL=redis://redis:6379/0
       - S3_ENDPOINT_URL=http://minio:9000
     volumes:
-      - ./web:/app/web
-      - ./pipeline:/app/pipeline
-      - ./config:/app/config
-      - ./alembic:/app/alembic
+      - ./src:/app/src
       - ./alembic.ini:/app/alembic.ini:ro
-      - ./raw_documents:/app/raw_documents
-      - ./data:/app/data
-      - ./artifacts:/app/artifacts
-      - artifacts_data:/app/artifacts/runs
-      - scratch_data:/app/.scratch
+      - ./var:/app/var
+      - artifacts_data:/app/var/runs
+      - scratch_data:/app/var/scratch
       - hf_cache:/root/.cache/huggingface
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -127,7 +124,7 @@ services:
   celery_worker:
     build:
       context: .
-      dockerfile: Dockerfile.worker
+      dockerfile: docker/worker.Dockerfile
       args:
         TARGET_DEVICE: ${TARGET_DEVICE:-auto}
     image: doctune-celery-worker:latest
@@ -144,22 +141,19 @@ services:
     env_file:
       - .env
     environment:
+      - DOCTUNE_ROOT=/app
+      - DOCTUNE_DATA_DIR=/app/var
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:-doctune_secure_password_2026}@postgres:5432/${POSTGRES_DB:-doctune_studio}
       - DATABASE_URL_SYNC=postgresql+psycopg2://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:-doctune_secure_password_2026}@postgres:5432/${POSTGRES_DB:-doctune_studio}
       - REDIS_URL=redis://redis:6379/0
       - S3_ENDPOINT_URL=http://minio:9000
       - PYTHONUNBUFFERED=1
     volumes:
-      - ./web:/app/web
-      - ./pipeline:/app/pipeline
-      - ./config:/app/config
-      - ./alembic:/app/alembic
+      - ./src:/app/src
       - ./alembic.ini:/app/alembic.ini:ro
-      - ./raw_documents:/app/raw_documents
-      - ./data:/app/data
-      - ./artifacts:/app/artifacts
-      - artifacts_data:/app/artifacts/runs
-      - scratch_data:/app/.scratch
+      - ./var:/app/var
+      - artifacts_data:/app/var/runs
+      - scratch_data:/app/var/scratch
       - hf_cache:/root/.cache/huggingface
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -171,7 +165,7 @@ services:
     image: doctune-celery-worker:latest
     container_name: doctune-celery-beat
     restart: unless-stopped
-    command: ["celery", "-A", "web.celery_app.app", "beat", "--loglevel=info"]
+    command: ["celery", "-A", "doctune.worker.celery_app.app", "beat", "--loglevel=info"]
     depends_on:
       redis:
         condition: service_healthy
@@ -180,12 +174,14 @@ services:
     env_file:
       - .env
     environment:
+      - DOCTUNE_ROOT=/app
+      - DOCTUNE_DATA_DIR=/app/var
       - REDIS_URL=redis://redis:6379/0
       - DATABASE_URL_SYNC=postgresql+psycopg2://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:-doctune_secure_password_2026}@postgres:5432/${POSTGRES_DB:-doctune_studio}
       - PYTHONUNBUFFERED=1
     volumes:
-      - ./web:/app/web
-      - ./pipeline:/app/pipeline
+      - ./src:/app/src
+      - ./var:/app/var
     networks:
       - doctune-net
 
@@ -227,7 +223,7 @@ services:
     ports:
       - "${LLAMA_CPP_PORT:-8080}:8080"
     volumes:
-      - ./artifacts:/models
+      - ./var/runs:/models
       - hf_cache:/root/.cache/huggingface
     command: ["--host", "0.0.0.0", "--port", "8080", "-m", "/models/default.gguf"]
     profiles:
