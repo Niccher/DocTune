@@ -1,15 +1,16 @@
 # ==============================================================================
-# .dockerignore
-# Excludes unnecessary files and secrets from Docker build contexts.
-# Dramatically speeds up image builds and prevents leaking local credentials.
+# .dockerignore — DocTune Studio
+# Excludes runtime state, secrets, caches, docs, and tests from build contexts.
 # ==============================================================================
 
-# Git internals
+# Git & CI metadata
 .git/
 .gitignore
+.gitattributes
 .github/
+.editorconfig
 
-# Python virtual environments & interpreters
+# Python virtual environments, bytecode & build artifacts
 .venv/
 venv/
 ENV/
@@ -18,36 +19,65 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.egg-info/
+.eggs/
+dist/
+build/
+.mypy_cache/
+.ruff_cache/
 
-# Secrets and environment configurations
+# Secrets and local environment files
 .env
+.env.*
+!.env.example
 *.key
 *.pem
 *.secret
 
-# Training outputs, model weights, checkpoints
+# Standard unified runtime directory (target layout)
+var/
+
+# Legacy training outputs, model weights, checkpoints & artifacts
+artifacts/
 output_fft/
 output_lora/
 output_qlora/
 output_merged/
+output_gguf/
 checkpoint-*/
 runs/
 .runs/
 wandb/
 
-# Raw proprietary documents & uploaded buffers
+# Raw proprietary documents, local datasets, vector stores & databases
 raw_documents/
-data/private_docs.jsonl
+data/
 .scratch/
 .storage/
+.doctune/
 *.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
 *.sqlite3
+*.log
+*.pid
 
-# Test suites & artifacts
+# Tests, documentation & operational scripts not needed in runtime images
 tests/
+docs/
+site/
+mkdocs.yml
 .pytest_cache/
 .coverage
 htmlcov/
+etc/
+
+# Docker compose & local dev files
+docker-compose*.yml
+*.md
+!README.md
 
 # Editor and OS clutter
 .idea/
@@ -56,4 +86,3 @@ htmlcov/
 *~
 .DS_Store
 Thumbs.db
-walkthrough.md

@@ -1,16 +1,41 @@
-# Python bytecode and cache
+# ==============================================================================
+# .gitignore — DocTune Studio
+# ==============================================================================
+
+# Python bytecode, packaging & caches
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.egg-info/
+.eggs/
+dist/
+build/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
 
-# Environments
+# Virtual environments
 .venv/
 venv/
 ENV/
 env/
 
-# Training and model outputs / checkpoints
+# Secrets & local environment overrides
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.secret
+
+# Standard unified runtime directory (target layout)
+var/
+
+# Legacy runtime & training outputs (kept during migration)
+artifacts/
 output_fft/
 output_lora/
 output_qlora/
@@ -21,24 +46,36 @@ runs/
 .runs/
 wandb/
 
-# Raw and proprietary document inputs
+# Raw documents, datasets, vector stores & local state
 raw_documents/
 data/datasets/*.jsonl
 data/datasets/manifest.json
+data/private_docs.jsonl
+data/preference_pairs.jsonl
+data/vectorstore/
 !data/datasets/.gitkeep
-
-# Logs and system files
-*.log
-.DS_Store
-.idea/
-.vscode/
-
-# Local Environment & Scratch
-.env
 .scratch/
 .storage/
 .doctune/
-*.db
-*.pid
-data/vectorstore/
 
+# Local databases, logs & PIDs
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+*.pid
+
+# Stray test artifacts & docs build output
+etc/
+site/
+
+# Editor & OS clutter
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
