@@ -11,16 +11,24 @@ import time
 import shutil
 import hashlib
 import logging
+import tempfile
+import threading
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
 
-from doctune.pipeline.common import PROJECT_ROOT, DATA_DIR, DEFAULT_JSONL
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
+
+from doctune.pipeline.common import DATA_DIR, DEFAULT_JSONL
 
 logger = logging.getLogger("doctune.dataset_version")
 
 DATASETS_DIR = DATA_DIR / "datasets"
 MANIFEST_FILE = DATASETS_DIR / "manifest.json"
+_manifest_thread_lock = threading.RLock()
 
 
 def now_utc_iso() -> str:
@@ -34,22 +42,49 @@ class DatasetVersionService:
 
     def _ensure_manifest(self):
         if not MANIFEST_FILE.exists():
-            with open(MANIFEST_FILE, "w", encoding="utf-8") as f:
-                json.dump({"active_version": None, "versions": []}, f, indent=2)
+            self._write_manifest({"active_version": None, "versions": []})
 
     def _read_manifest(self) -> Dict[str, Any]:
-        self._ensure_manifest()
-        try:
-            with open(MANIFEST_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            logger.error("Failed to read dataset manifest: %s", e)
-            return {"active_version": None, "versions": []}
+        with _manifest_thread_lock:
+            self._ensure_manifest()
+            try:
+                with open(MANIFEST_FILE, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception as e:
+                logger.error("Failed to read dataset manifest: %s", e)
+                return {"active_version": None, "versions": []}
 
     def _write_manifest(self, data: Dict[str, Any]):
-        DATASETS_DIR.mkdir(parents=True, exist_ok=True)
-        with open(MANIFEST_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        """Atomically write manifest.json using an exclusive lock + temp file + replace()."""
+        with _manifest_thread_lock:
+            DATASETS_DIR.mkdir(parents=True, exist_ok=True)
+            lock_path = MANIFEST_FILE.with_suffix(".json.lock")
+            lock_fh = open(lock_path, "a+", encoding="utf-8")
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(MANIFEST_FILE.parent),
+                    prefix=".manifest.",
+                    suffix=".tmp",
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                        json.dump(data, tf, indent=2)
+                        tf.flush()
+                        os.fsync(tf.fileno())
+                    tmp_path.replace(MANIFEST_FILE)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+            finally:
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    except Exception:
+                        pass
+                lock_fh.close()
 
     def compute_sha256(self, file_path: Path) -> str:
         hasher = hashlib.sha256()
@@ -78,7 +113,25 @@ class DatasetVersionService:
         meta = metadata or {}
 
         manifest = self._read_manifest()
-        version_num = len(manifest.get("versions", [])) + 1
+        existing_versions = manifest.get("versions", [])
+
+        # Deduplicate by SHA-256 content hash
+        for existing in existing_versions:
+            if existing.get("sha256") == file_hash and existing.get("path") and Path(existing["path"]).exists():
+                if set_active:
+                    for v in existing_versions:
+                        v["is_active"] = (v.get("version_id") == existing.get("version_id"))
+                    manifest["active_version"] = existing["version_id"]
+                    self._write_manifest(manifest)
+                    if source_file != DEFAULT_JSONL:
+                        try:
+                            shutil.copy2(Path(existing["path"]), DEFAULT_JSONL)
+                        except Exception as e:
+                            logger.warning("Failed to update DEFAULT_JSONL alias: %s", e)
+                logger.info("Deduplicated dataset version by SHA-256 %s -> %s", file_hash[:12], existing["version_id"])
+                return {**existing, "deduplicated": True}
+
+        version_num = len(existing_versions) + 1
         version_tag = tag.strip() if tag and tag.strip() else f"v{version_num}"
         version_id = f"ds_{version_tag}_{ts}_{file_hash[:8]}"
 
@@ -109,13 +162,10 @@ class DatasetVersionService:
         dest_path = DATASETS_DIR / dest_filename
         shutil.copy2(source_file, dest_path)
 
-        # Upload to MinIO / S3
+        # Upload once to MinIO / S3 under canonical versioned key
         from doctune.services.storage_service import storage_service
         s3_key = f"datasets/{dest_filename}"
-        s3_tag_key = f"datasets/{version_tag}.jsonl"
         storage_service.upload_file(dest_path, storage_service.bucket_datasets, s3_key)
-        if s3_key != s3_tag_key:
-            storage_service.upload_file(dest_path, storage_service.bucket_datasets, s3_tag_key)
 
         entry = {
             "version_id": version_id,

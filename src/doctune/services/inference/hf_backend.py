@@ -6,6 +6,7 @@ Used when torch/transformers is installed and direct in-memory execution is requ
 """
 
 import os
+import time
 import json
 import logging
 from typing import Dict, Any, List, Optional, AsyncGenerator
@@ -28,8 +29,8 @@ class HuggingFaceBackend(InferenceBackend):
 
     async def is_available(self) -> bool:
         try:
-            import torch
-            import transformers
+            import torch  # noqa: F401
+            import transformers  # noqa: F401
             return True
         except ImportError:
             return False
@@ -54,7 +55,12 @@ class HuggingFaceBackend(InferenceBackend):
             "loaded_adapter": self.loaded_adapter_path,
         }
 
-    def _ensure_loaded(self, model_id: str, adapter_path: Optional[str] = None):
+    def _ensure_loaded(
+        self,
+        model_id: str,
+        adapter_path: Optional[str] = None,
+        trust_remote_code: bool = False,
+    ):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
         from peft import PeftModel
@@ -66,12 +72,12 @@ class HuggingFaceBackend(InferenceBackend):
         dtype = torch.bfloat16 if device == "cuda" and torch.cuda.is_bf16_supported() else (torch.float16 if device in ("cuda", "mps") else torch.float32)
 
         logger.info("Loading HuggingFace model %s on %s (%s)", model_id, device, dtype)
-        tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=trust_remote_code)
         model = AutoModelForCausalLM.from_pretrained(
             model_id,
             torch_dtype=dtype,
             device_map="auto" if device == "cuda" else None,
-            trust_remote_code=True,
+            trust_remote_code=trust_remote_code,
         )
         if device != "cuda":
             model.to(device)

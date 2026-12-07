@@ -6,7 +6,6 @@ upon job start, completion, failure, and regression detection.
 """
 
 import os
-import json
 import logging
 from typing import Dict, Any, Optional
 import httpx
@@ -24,19 +23,25 @@ class NotificationService:
 
     async def notify_job_status(
         self,
-        job_id: str,
-        job_type: str,
-        status: str,
+        job_id: Optional[str] = None,
+        job_type: str = "TRAINING",
+        status: str = "UNKNOWN",
         details: Optional[Dict[str, Any]] = None,
+        *,
+        run_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ):
         """Send notification to configured webhooks."""
         details = details or {}
-        title = f"DocTune Job {job_id} ({job_type}): {status.upper()}"
+        effective_id = job_id or run_id or "unknown"
+        title = f"DocTune Job {effective_id} ({job_type}): {status.upper()}"
         color = 0x28A745 if status == "COMPLETED" else (0xDC3545 if status == "FAILED" else 0x007BFF)
 
         # Standard payload
-        payload = {
-            "job_id": job_id,
+        payload: Dict[str, Any] = {
+            "job_id": effective_id,
+            "run_id": run_id or effective_id,
+            "project_id": project_id,
             "job_type": job_type,
             "status": status,
             "details": details,

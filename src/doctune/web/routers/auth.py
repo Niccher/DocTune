@@ -5,20 +5,22 @@ Authentication endpoints for user registration, login, logout,
 password recovery, project membership, and role-based access control (RBAC).
 """
 
+import logging
 import os
 import secrets
-import logging
-from typing import Dict, Any, Optional, List
-from fastapi import APIRouter, Request, Response, HTTPException, status, Depends
+from datetime import UTC
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
-from doctune.services.auth_service import auth_service
+from doctune.core.security import scoped_query  # noqa: F401
+from doctune.db.models import Project, ProjectMember, User
+from doctune.db.session import get_db, resolve_session
 from doctune.services.audit_service import audit_service
+from doctune.services.auth_service import auth_service
 from doctune.services.config_service import config_service
 from doctune.web.templates_config import templates
-from doctune.db.models import User, Project, ProjectMember
-from doctune.db.session import get_db, resolve_session
 
 logger = logging.getLogger("doctune.auth")
 router = APIRouter(tags=["authentication"])
@@ -26,7 +28,7 @@ router = APIRouter(tags=["authentication"])
 
 # ── Dependency Guards for Route Protection ───────────────────────────────────
 
-def get_current_user(request: Request) -> Optional[User]:
+def get_current_user(request: Request) -> User | None:
     """Retrieve authenticated user from request state if present."""
     return getattr(request.state, "user", None)
 
@@ -100,20 +102,9 @@ def get_project_id(request: Request) -> str:
     )
 
 
-def scoped_query(db: Any, model: Any, project_id: str):
-    """
-    Return a SQLAlchemy Query scoped to the given project_id if the model has a project_id column.
-    Ensures cross-tenant query isolation (G-08).
-    """
-    query = db.query(model)
-    if hasattr(model, "project_id"):
-        query = query.filter(model.project_id == project_id)
-    return query
-
-
 # ── Redis / In-Memory Login Rate Limiting (G-07) ──────────────────────────────
 
-_LOGIN_ATTEMPTS: Dict[str, List[float]] = {}
+_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
 _REDIS_CLIENT = None
 _REDIS_CHECKED = False
 
@@ -127,7 +118,7 @@ def _get_redis():
             client = redis.from_url(url, decode_responses=True, socket_connect_timeout=0.5)
             client.ping()
             _REDIS_CLIENT = client
-        except Exception:
+        except Exception:  # noqa: BLE001
             _REDIS_CLIENT = None
     return _REDIS_CLIENT
 
@@ -140,8 +131,8 @@ def check_login_rate_limit(key: str, limit: int = 5, window_sec: int = 60) -> bo
             count = r.get(r_key)
             if count is not None and int(count) >= limit:
                 return False
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Redis rate-limit read fallback: %s", exc)
 
     import time
     now = time.time()
@@ -159,8 +150,8 @@ def record_failed_attempt(key: str, window_sec: int = 60):
             pipe.incr(r_key)
             pipe.expire(r_key, window_sec)
             pipe.execute()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Redis rate-limit write fallback: %s", exc)
 
     import time
     _LOGIN_ATTEMPTS.setdefault(key, []).append(time.time())
@@ -171,14 +162,14 @@ def clear_failed_attempts(key: str):
     if r:
         try:
             r.delete(f"rate:login:{key}")
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Redis rate-limit clear fallback: %s", exc)
     _LOGIN_ATTEMPTS.pop(key, None)
 
 
 # ── UI Route Handlers ─────────────────────────────────────────────────────────
 
-def _safe_next_url(url: Optional[str]) -> str:
+def _safe_next_url(url: str | None) -> str:
     """Validate and sanitize redirect URL to prevent open redirect vulnerabilities."""
     if not url or not isinstance(url, str):
         return "/dashboard"
@@ -308,8 +299,9 @@ async def login_api(request: Request):
         )
         return JSONResponse({"status": "error", "message": msg}, status_code=status.HTTP_401_UNAUTHORIZED)
 
-    for k in keys_to_check:
-        clear_failed_attempts(k)
+    # Only clear the per-account counter; keep the IP-wide counter intact
+    if identifier:
+        clear_failed_attempts(f"{client_ip}:{identifier}")
 
     user_agent = request.headers.get("user-agent")
     token = auth_service.create_session_token(
@@ -369,6 +361,9 @@ async def login_api(request: Request):
         key="doctune_operator",
         value=user.full_name or user.username,
         max_age=max_age,
+        httponly=False,
+        secure=is_production,
+        samesite="lax",
         path="/",
     )
     return response
@@ -377,6 +372,14 @@ async def login_api(request: Request):
 @router.post("/api/v1/auth/register", response_class=JSONResponse)
 async def register_api(request: Request):
     """Register a new user account."""
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"register:{client_ip}"
+    if not check_login_rate_limit(rate_key, limit=10, window_sec=300):
+        return JSONResponse(
+            {"status": "error", "message": "Too many registration attempts. Please try again later."},
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+
     body = {}
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
@@ -395,7 +398,9 @@ async def register_api(request: Request):
     auth_cfg = config_service.get_auth_config()
 
     curr_user = getattr(request.state, "user", None)
-    if not is_first and not auth_cfg.get("allow_registration", True) and not (curr_user and curr_user.role == "admin"):
+    is_admin_creating = bool(curr_user and curr_user.role == "admin")
+    if not is_first and not auth_cfg.get("allow_registration", True) and not is_admin_creating:
+        record_failed_attempt(rate_key, window_sec=300)
         return JSONResponse({"status": "error", "message": "Public registration is disabled on this server."}, status_code=403)
 
     ok, user, msg = auth_service.create_user(
@@ -406,15 +411,10 @@ async def register_api(request: Request):
     )
 
     if not ok or not user:
+        record_failed_attempt(rate_key, window_sec=300)
         return JSONResponse({"status": "error", "message": msg}, status_code=400)
 
-    client_ip = request.client.host if request.client else "unknown"
-    token = auth_service.create_session_token(
-        user_id=user.id,
-        ip_address=client_ip,
-        user_agent=request.headers.get("user-agent"),
-    )
-    csrf_token = secrets.token_hex(16)
+    record_failed_attempt(rate_key, window_sec=300)
 
     audit_service.log(
         action="AUTH_REGISTER",
@@ -423,22 +423,39 @@ async def register_api(request: Request):
         request=request,
         status="SUCCESS",
         severity="INFO",
-        actor_user_id=str(user.id),
-        actor_name=user.full_name or user.username,
-        details={"username": user.username, "role": user.role, "is_first_user": is_first},
+        actor_user_id=str(curr_user.id if is_admin_creating else user.id),
+        actor_name=(curr_user.full_name or curr_user.username) if is_admin_creating else (user.full_name or user.username),
+        details={"username": user.username, "role": user.role, "is_first_user": is_first, "created_by_admin": is_admin_creating},
     )
+
+    user_payload = {
+        "id": user.id,
+        "email": user.email,
+        "username": user.username,
+        "full_name": user.full_name,
+        "role": user.role,
+    }
+
+    # Avoid overwriting the authenticated administrator's session cookies when creating another user
+    if is_admin_creating:
+        return JSONResponse({
+            "status": "success",
+            "message": "Account created successfully.",
+            "user": user_payload,
+        })
+
+    token = auth_service.create_session_token(
+        user_id=user.id,
+        ip_address=client_ip,
+        user_agent=request.headers.get("user-agent"),
+    )
+    csrf_token = secrets.token_hex(16)
 
     response = JSONResponse({
         "status": "success",
         "message": "Account created successfully.",
         "csrf_token": csrf_token,
-        "user": {
-            "id": user.id,
-            "email": user.email,
-            "username": user.username,
-            "full_name": user.full_name,
-            "role": user.role,
-        },
+        "user": user_payload,
     })
 
     is_production = os.environ.get("DOCTUNE_ENV", "development").lower() == "production"
@@ -464,6 +481,9 @@ async def register_api(request: Request):
         key="doctune_operator",
         value=user.full_name or user.username,
         max_age=30 * 24 * 3600,
+        httponly=False,
+        secure=is_production,
+        samesite="lax",
         path="/",
     )
     return response
@@ -471,7 +491,16 @@ async def register_api(request: Request):
 
 @router.post("/api/v1/auth/forgot-password", response_class=JSONResponse)
 async def forgot_password_api(request: Request):
-    """Generate password reset token."""
+    """Generate password reset token without leaking it in HTTP responses."""
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"forgot:{client_ip}"
+    if not check_login_rate_limit(rate_key, limit=5, window_sec=300):
+        return JSONResponse(
+            {"status": "error", "message": "Too many password reset requests. Please try again later."},
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+    record_failed_attempt(rate_key, window_sec=300)
+
     body = {}
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
@@ -492,17 +521,24 @@ async def forgot_password_api(request: Request):
         details={"email": email},
     )
 
-    resp_data: Dict[str, Any] = {"status": "success", "message": msg}
-    if ok and token and os.environ.get("DOCTUNE_ENV") != "production":
-        resp_data["dev_reset_token"] = token
-        resp_data["dev_reset_link"] = f"/reset-password?token={token}"
+    is_production = os.environ.get("DOCTUNE_ENV", "development").lower() == "production"
+    if ok and token and not is_production:
+        logger.info("Non-production password reset link for %s: /reset-password?token=%s", email, token)
 
-    return JSONResponse(resp_data)
+    return JSONResponse({"status": "success", "message": msg})
 
 
 @router.post("/api/v1/auth/reset-password", response_class=JSONResponse)
 async def reset_password_api(request: Request):
     """Reset password and revoke all prior sessions."""
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"reset:{client_ip}"
+    if not check_login_rate_limit(rate_key, limit=5, window_sec=300):
+        return JSONResponse(
+            {"status": "error", "message": "Too many password reset attempts. Please try again later."},
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+
     body = {}
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
@@ -516,7 +552,10 @@ async def reset_password_api(request: Request):
 
     ok, user, msg = auth_service.reset_password_with_token(token, new_password)
     if not ok or not user:
+        record_failed_attempt(rate_key, window_sec=300)
         return JSONResponse({"status": "error", "message": msg}, status_code=400)
+
+    clear_failed_attempts(rate_key)
 
     audit_service.log(
         action="PASSWORD_RESET",
@@ -556,6 +595,7 @@ async def logout_api(request: Request):
     response.delete_cookie(key="doctune_session", path="/")
     response.delete_cookie(key="doctune_csrf", path="/")
     response.delete_cookie(key="doctune_operator", path="/")
+    response.delete_cookie(key="doctune_project", path="/")
     return response
 
 
@@ -584,7 +624,7 @@ async def get_current_user_profile(request: Request):
 
 
 @router.get("/api/v1/auth/users", response_class=JSONResponse)
-async def list_users_api(request: Request, user: User = Depends(require_site_admin)):
+async def list_users_api(request: Request, user: User = Depends(require_site_admin)):  # noqa: B008
     """Return list of accounts (administrator-accessible)."""
     users = auth_service.list_users(limit=100)
     return {"status": "success", "count": len(users), "users": users}
@@ -593,14 +633,14 @@ async def list_users_api(request: Request, user: User = Depends(require_site_adm
 # ── Multi-Tenant Project Management Endpoints ─────────────────────────────────
 
 @router.get("/api/v1/projects", response_class=JSONResponse)
-async def list_projects_api(request: Request, user: User = Depends(require_user)):
+async def list_projects_api(request: Request, user: User = Depends(require_user)):  # noqa: B008
     """List all projects available to the active user."""
     projects = auth_service.get_user_projects(user.id)
     return {"status": "success", "projects": projects}
 
 
 @router.post("/api/v1/projects/switch", response_class=JSONResponse)
-async def switch_project_api(request: Request, user: User = Depends(require_user)):
+async def switch_project_api(request: Request, user: User = Depends(require_user)):  # noqa: B008
     """Switch the current active workspace cookie."""
     body = {}
     content_type = request.headers.get("content-type", "")
@@ -615,16 +655,25 @@ async def switch_project_api(request: Request, user: User = Depends(require_user
     if not role:
         raise HTTPException(status_code=403, detail="You do not have access to this workspace.")
 
+    is_production = os.environ.get("DOCTUNE_ENV", "development").lower() == "production"
     response = JSONResponse({"status": "success", "active_project_id": project_id, "role": role})
-    response.set_cookie(key="doctune_project", value=project_id, max_age=30 * 24 * 3600, path="/")
+    response.set_cookie(
+        key="doctune_project",
+        value=project_id,
+        max_age=30 * 24 * 3600,
+        httponly=True,
+        secure=is_production,
+        samesite="lax",
+        path="/",
+    )
     return response
 
 
 @router.post("/api/v1/projects", response_class=JSONResponse)
 async def create_project_api(
     request: Request,
-    user: User = Depends(require_user),
-    db: Session = Depends(get_db),
+    user: User = Depends(require_user),  # noqa: B008
+    db: Session = Depends(get_db),  # noqa: B008
 ):
     """Create a new isolated project workspace."""
     body = {}
@@ -655,7 +704,7 @@ async def create_project_api(
             return JSONResponse({"status": "error", "message": f"Project slug '{slug}' already exists."}, status_code=400)
 
         proj_id = f"proj_{secrets.token_hex(8)}"
-        from datetime import datetime, timezone
+        from datetime import datetime
         new_proj = Project(
             id=proj_id,
             name=name,
@@ -663,7 +712,7 @@ async def create_project_api(
             description=description,
             storage_quota_bytes=53687091200,
             created_by=user.id,
-            created_at=datetime.now(timezone.utc),
+            created_at=datetime.now(UTC),
         )
         active_db.add(new_proj)
         active_db.flush()
@@ -672,20 +721,29 @@ async def create_project_api(
             project_id=new_proj.id,
             user_id=user.id,
             role="admin",
-            created_at=datetime.now(timezone.utc),
+            created_at=datetime.now(UTC),
         )
         active_db.add(member)
         active_db.commit()
         active_db.refresh(new_proj)
 
+        is_production = os.environ.get("DOCTUNE_ENV", "development").lower() == "production"
         response = JSONResponse({
             "status": "success",
             "message": f"Workspace '{name}' created successfully.",
             "project": {"id": new_proj.id, "name": new_proj.name, "slug": new_proj.slug, "role": "admin"},
         })
-        response.set_cookie(key="doctune_project", value=new_proj.id, max_age=30 * 24 * 3600, path="/")
+        response.set_cookie(
+            key="doctune_project",
+            value=new_proj.id,
+            max_age=30 * 24 * 3600,
+            httponly=True,
+            secure=is_production,
+            samesite="lax",
+            path="/",
+        )
         return response
-    except Exception as ex:
+    except Exception as ex:  # noqa: BLE001
         active_db.rollback()
         logger.error("Failed creating project: %s", ex)
         return JSONResponse({"status": "error", "message": str(ex)}, status_code=500)

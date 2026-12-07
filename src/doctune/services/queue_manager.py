@@ -7,14 +7,12 @@ Supports priority queuing, worker heartbeats, and orphan reconciliation.
 """
 
 import os
-import json
 import logging
-from pathlib import Path
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone, timedelta
 from sqlalchemy.orm import Session
 
-from doctune.pipeline.common import PROJECT_ROOT, ARTIFACTS_ROOT, Config
+from doctune.pipeline.common import ARTIFACTS_ROOT
 from doctune.core.ids import generate_id
 from doctune.db.session import SessionLocal, HAS_SQLALCHEMY
 from doctune.db.models import Job, Run, Checkpoint, Project
@@ -55,7 +53,9 @@ class QueueManager:
 
         job_id = spec.get("job_id") or generate_id("job")
         run_id = spec.get("run_id") or generate_id("run")
-        job_type = spec.get("job_type", "TRAINING")
+        job_type = str(spec.get("job_type") or spec.get("type") or "TRAINING")
+        spec["job_type"] = job_type
+        spec["type"] = job_type
         gpu_req = int(spec.get("gpu_count", 1))
 
         close_session = False
@@ -149,10 +149,103 @@ class QueueManager:
                 "position": position,
                 "job_spec": spec,
             }
+        except StorageQuotaExceededException:
+            db.rollback()
+            raise
         except Exception as ex:
             logger.error("Failed to enqueue job: %s", ex)
             db.rollback()
             return {"status": "error", "message": str(ex)}
+        finally:
+            if close_session and db:
+                db.close()
+
+    async def dispatch_next(
+        self,
+        project_id: Optional[str] = None,
+        db: Optional[Session] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Transactionally claim the highest-priority QUEUED job and transition it to ASSIGNED.
+        Uses SELECT ... FOR UPDATE SKIP LOCKED on PostgreSQL and an atomic conditional UPDATE on SQLite.
+        """
+        if not HAS_SQLALCHEMY or not SessionLocal:
+            return None
+
+        close_session = False
+        if db is None:
+            db = SessionLocal()
+            close_session = True
+
+        try:
+            dialect_name = db.bind.dialect.name if db.bind is not None else ""
+            query = db.query(Job).filter(Job.status == "QUEUED")
+            if project_id:
+                query = query.filter(Job.project_id == project_id)
+            query = query.order_by(Job.priority.desc(), Job.queued_at.asc())
+
+            if dialect_name == "postgresql":
+                candidates = query.with_for_update(skip_locked=True).limit(10).all()
+            else:
+                candidates = query.limit(10).all()
+
+            now = now_utc()
+            for candidate in candidates:
+                proj = db.query(Project).filter(Project.id == candidate.project_id).first()
+                max_concurrent = getattr(proj, "max_concurrent_jobs", 2) or 2
+                active_count = db.query(Job).filter(
+                    Job.project_id == candidate.project_id,
+                    Job.status.in_(["RUNNING", "ASSIGNED"]),
+                ).count()
+                if active_count >= max_concurrent:
+                    continue
+
+                if dialect_name == "postgresql":
+                    candidate.status = "ASSIGNED"
+                    candidate.started_at = now
+                    candidate.heartbeat_at = now
+                else:
+                    updated = db.query(Job).filter(
+                        Job.id == candidate.id,
+                        Job.status == "QUEUED",
+                    ).update(
+                        {
+                            Job.status: "ASSIGNED",
+                            Job.started_at: now,
+                            Job.heartbeat_at: now,
+                        },
+                        synchronize_session="fetch",
+                    )
+                    if updated != 1:
+                        continue
+
+                run = db.query(Run).filter(Run.id == candidate.run_id).first()
+                if run and run.status == "QUEUED":
+                    run.status = "RUNNING"
+                    run.started_at = now
+
+                db.commit()
+                spec = dict(candidate.spec_json or {})
+                spec.setdefault("job_id", candidate.id)
+                spec.setdefault("run_id", candidate.run_id)
+                spec.setdefault("project_id", candidate.project_id)
+                spec["job_type"] = candidate.type
+                spec["type"] = candidate.type
+                return {
+                    "job_id": candidate.id,
+                    "run_id": candidate.run_id,
+                    "project_id": candidate.project_id,
+                    "type": candidate.type,
+                    "job_type": candidate.type,
+                    "status": "ASSIGNED",
+                    "priority": candidate.priority,
+                    "spec": spec,
+                }
+            return None
+        except Exception as ex:
+            logger.error("Failed dispatching next job: %s", ex)
+            db.rollback()
+            return None
         finally:
             if close_session and db:
                 db.close()
@@ -487,24 +580,23 @@ class QueueManager:
         # 1. Query registered checkpoints from DB
         if HAS_SQLALCHEMY and SessionLocal:
             try:
-                db = SessionLocal()
-                query = db.query(Checkpoint)
-                if project_id:
-                    query = query.filter(Checkpoint.project_id == project_id)
-                ckpts = query.order_by(Checkpoint.created_at.desc()).limit(50).all()
-                for c in ckpts:
-                    results.append({
-                        "name": c.name,
-                        "method": c.adapter_type or "qlora",
-                        "path": c.disk_path,
-                        "step": c.step,
-                        "run_id": c.run_id,
-                        "val_loss": c.val_loss,
-                        "created_at": c.created_at.isoformat() if c.created_at else None,
-                    })
-                db.close()
-            except Exception:
-                pass
+                with SessionLocal() as db:
+                    query = db.query(Checkpoint)
+                    if project_id:
+                        query = query.filter(Checkpoint.project_id == project_id)
+                    ckpts = query.order_by(Checkpoint.created_at.desc()).limit(50).all()
+                    for c in ckpts:
+                        results.append({
+                            "name": c.name,
+                            "method": c.adapter_type or "qlora",
+                            "path": c.disk_path,
+                            "step": c.step,
+                            "run_id": c.run_id,
+                            "val_loss": c.val_loss,
+                            "created_at": c.created_at.isoformat() if c.created_at else None,
+                        })
+            except Exception as ex:
+                logger.debug("Failed querying checkpoints from DB: %s", ex)
 
         # 2. Also scan ARTIFACTS_ROOT/runs/*/checkpoints/ for intermediate checkpoints
         runs_dir = ARTIFACTS_ROOT / "runs"

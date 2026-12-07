@@ -7,7 +7,7 @@ into clear, actionable UI guidance.
 """
 
 import re
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
 
 # Structured Error Codes
 CUDA_OOM = "CUDA_OOM"
@@ -60,7 +60,7 @@ def classify_training_error(error: Exception, context: Optional[Dict[str, Any]] 
     # 3. Missing Chat Template
     if "chat template" in err_str.lower() or "apply_chat_template" in err_str:
         return {
-            "code": "CHAT_TEMPLATE_MISSING",
+            "code": MISSING_CHAT_TEMPLATE,
             "title": "Missing Tokenizer Chat Template",
             "message": "The base model tokenizer has no built-in chat template.",
             "hint": "Select an '-Instruct' or '-Chat' variant of the model, or specify a custom chat template in the advanced settings drawer.",

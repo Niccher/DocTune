@@ -12,13 +12,13 @@ Software engineers and contributors: see [docs/README.md](docs/README.md).
 | Component | URL / Endpoint | Purpose |
 | :--- | :--- | :--- |
 | **Web Studio UI** | `http://localhost` | Interactive pipeline dashboard, loss curves, model playground |
-| **MinIO S3 Console** | `http://localhost:9001` | Object storage browser (User: `minioadmin`, Pass: `minioadmin_secure_password_2026`) |
-| **FastAPI Swagger** | `http://localhost/docs` | Interactive REST API documentation |
-| **Dozzle Log Monitor**| `http://localhost:8888` | Real-time container log monitoring & streaming |
+| **MinIO S3 Console** | `http://127.0.0.1:9001` | Object storage browser (credentials configured in `.env`) |
+| **FastAPI Swagger** | `http://localhost/api/docs` | Interactive REST API documentation |
+| **Dozzle Log Monitor**| `http://127.0.0.1:8888` | Real-time container log monitoring (opt-in `--profile monitoring`) |
 | **Health Probe** | `GET http://localhost/health` | Container readiness verification (HTTP 200) |
-| **Redis Broker** | `redis://localhost:6379` | In-memory message broker & Pub/Sub telemetry stream |
-| **PostgreSQL DB** | `postgresql://localhost:5432` | Relational storage for runs, metrics, and checkpoints |
-| **Vector Store (RAG)**| In-Process (`./data/vectorstore`) | Persistent SQLite/HNSW vector store for RAG (zero extra containers) |
+| **Redis Broker** | `redis://127.0.0.1:6379` | Password-protected message broker & Pub/Sub telemetry stream |
+| **PostgreSQL DB** | `postgresql://127.0.0.1:5432` | Relational storage for runs, metrics, and checkpoints |
+| **Vector Store (RAG)**| In-Process (`./var/vectorstore`) | Persistent SQLite/HNSW vector store for RAG (zero extra containers) |
 
 ## Prerequisites
 
@@ -46,7 +46,7 @@ bash scripts/deploy.sh --with-llamacpp
 bash scripts/deploy.sh --with-ollama
 ```
 
-The script inspects host CPU/RAM/disk, auto-creates swap if constrained, configures `.env`, builds all containers, runs database migrations, provisions MinIO buckets, and verifies system health.
+The script inspects host CPU/RAM/disk (pass `--create-swap` to opt in to swapfile provisioning), bootstraps strong random secrets in `.env`, builds all containers, runs database migrations, provisions MinIO buckets, and verifies system health.
 
 #### Modular Inference Runner Commands
 Manage host inference backends directly via the master CLI without restarting containers:

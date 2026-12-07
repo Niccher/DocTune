@@ -1386,7 +1386,7 @@
     pullBtn.disabled = true;
     pullBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Pulling...';
     pullContainer.classList.remove('d-none');
-    pullStatusText.innerHTML = `<span class="spinner-border spinner-border-sm me-1 text-primary"></span> Initiating pull for <code>${targetModel}</code>...`;
+    pullStatusText.innerHTML = `<span class="spinner-border spinner-border-sm me-1 text-primary"></span> Initiating pull for <code>${escapeHtml(targetModel)}</code>...`;
     pullPercentText.innerText = '0%';
     pullProgressBar.style.width = '0%';
     pullProgressBar.className = 'progress-bar progress-bar-striped progress-bar-animated bg-success';
@@ -1424,7 +1424,7 @@
             pullProgressBar.style.width = '100%';
             pullPercentText.innerText = '100%';
             pullPercentText.className = 'badge bg-success';
-            pullStatusText.innerHTML = `<i class="bi bi-check-circle-fill text-success me-1"></i> ${statusData.detail || 'Model downloaded and ready!'}`;
+            pullStatusText.innerHTML = `<i class="bi bi-check-circle-fill text-success me-1"></i> ${escapeHtml(statusData.detail || 'Model downloaded and ready!')}`;
             pullBtn.disabled = false;
             pullBtn.innerHTML = '<i class="bi bi-cloud-arrow-down"></i> Pull';
             showToast(`Model ${targetModel} is ready!`, 'success');
@@ -1437,7 +1437,7 @@
             pullProgressBar.className = 'progress-bar bg-danger';
             pullPercentText.innerText = 'Failed';
             pullPercentText.className = 'badge bg-danger';
-            pullStatusText.innerHTML = `<i class="bi bi-x-circle-fill text-danger me-1"></i> ${statusData.error || 'Download failed'}`;
+            pullStatusText.innerHTML = `<i class="bi bi-x-circle-fill text-danger me-1"></i> ${escapeHtml(statusData.error || 'Download failed')}`;
             pullBtn.disabled = false;
             pullBtn.innerHTML = '<i class="bi bi-cloud-arrow-down"></i> Pull';
             showToast(`Failed downloading ${targetModel}`, 'error');
@@ -1445,7 +1445,7 @@
             const prog = statusData.progress || 10;
             pullProgressBar.style.width = prog + '%';
             pullPercentText.innerText = prog + '%';
-            pullStatusText.innerHTML = `<span class="spinner-border spinner-border-sm me-1 text-primary"></span> ${statusData.detail || 'Downloading model layers...'}`;
+            pullStatusText.innerHTML = `<span class="spinner-border spinner-border-sm me-1 text-primary"></span> ${escapeHtml(statusData.detail || 'Downloading model layers...')}`;
           }
         } catch (err) {
           clearInterval(pullPollTimer);
@@ -1477,17 +1477,17 @@
       });
       const data = await res.json();
       if (data.status === 'success') {
-        let badgeHtml = Object.entries(data.counts).map(([k, v]) => `<span class="badge bg-secondary me-1">${k}: ${v}</span>`).join('');
+        let badgeHtml = Object.entries(data.counts).map(([k, v]) => `<span class="badge bg-secondary me-1">${escapeHtml(k)}: ${escapeHtml(v)}</span>`).join('');
         box.innerHTML = `
-          <div class="mb-1 text-success fw-semibold"><i class="bi bi-check2-circle me-1"></i> Scrubbed (${data.entities_detected.length} entities):</div>
+          <div class="mb-1 text-success fw-semibold"><i class="bi bi-check2-circle me-1"></i> Scrubbed (${escapeHtml(data.entities_detected.length)} entities):</div>
           <div class="text-secondary small mb-2">${badgeHtml}</div>
-          <div class="p-2 border rounded bg-body-secondary text-break">${data.redacted_text}</div>
+          <div class="p-2 border rounded bg-body-secondary text-break">${escapeHtml(data.redacted_text)}</div>
         `;
       } else {
         box.innerHTML = '<span class="text-danger">Failed to preview redaction.</span>';
       }
     } catch (e) {
-      box.innerHTML = '<span class="text-danger">Error: ' + e.message + '</span>';
+      box.innerHTML = `<span class="text-danger">Error: ${escapeHtml(e.message)}</span>`;
     }
   }
 
@@ -1704,11 +1704,11 @@
         cachedRagChunks = json.data.chunks || [];
         renderChunkRows(cachedRagChunks);
       } else {
-        bodyEl.innerHTML = `<tr><td colspan="4" class="text-center text-danger py-4">${json.message || 'Failed to load chunks.'}</td></tr>`;
+        bodyEl.innerHTML = `<tr><td colspan="4" class="text-center text-danger py-4">${escapeHtml(json.message || 'Failed to load chunks.')}</td></tr>`;
         if (counterEl) counterEl.textContent = '0 chunks';
       }
     } catch (e) {
-      bodyEl.innerHTML = `<tr><td colspan="4" class="text-center text-danger py-4">Error: ${e.message}</td></tr>`;
+      bodyEl.innerHTML = `<tr><td colspan="4" class="text-center text-danger py-4">Error: ${escapeHtml(e.message)}</td></tr>`;
       if (counterEl) counterEl.textContent = 'Error';
     }
   }
@@ -1724,17 +1724,18 @@
     }
 
     bodyEl.innerHTML = chunks.map((c, i) => {
-      const escaped = (c.text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      const source = (c.source || 'Unknown').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const escaped = escapeHtml(c.text || '');
+      const source = escapeHtml(c.source || 'Unknown');
+      const chunkId = escapeHtml(c.id || '-');
       return `<tr>
         <td class="text-muted small">${i + 1}</td>
         <td>
           <span class="badge bg-primary-subtle text-primary border font-monospace text-truncate d-inline-block" style="max-width: 220px;" title="${source}">
             <i class="bi bi-file-earmark-text me-1"></i>${source}
           </span>
-          <div class="text-muted" style="font-size: 0.7rem;">ID: ${c.id || '-'}</div>
+          <div class="text-muted" style="font-size: 0.7rem;">ID: ${chunkId}</div>
         </td>
-        <td class="small text-muted font-monospace">${(c.char_count || (c.text || '').length)} chars</td>
+        <td class="small text-muted font-monospace">${escapeHtml(c.char_count || (c.text || '').length)} chars</td>
         <td>
           <div class="p-2 bg-body-secondary rounded font-monospace small" style="white-space: pre-wrap; max-height: 120px; overflow-y: auto; font-size: 0.8rem;">${escaped}</div>
         </td>
@@ -1772,14 +1773,14 @@
         const counts = d.entity_counts || {};
         const files = d.files_scrubbed || [];
 
-        let badges = Object.entries(counts).map(([k, v]) => `<span class="badge bg-secondary me-2 mb-1 p-2"><i class="bi bi-tag me-1"></i>${k}: <strong>${v}</strong></span>`).join('');
+        let badges = Object.entries(counts).map(([k, v]) => `<span class="badge bg-secondary me-2 mb-1 p-2"><i class="bi bi-tag me-1"></i>${escapeHtml(k)}: <strong>${escapeHtml(v)}</strong></span>`).join('');
         if (!badges) badges = '<span class="text-muted small">No PII detected or redaction disabled in current files.</span>';
 
         let filesRows = files.map(f => {
-          let cntBadge = Object.entries(f.counts || {}).map(([k, v]) => `<span class="badge bg-body-secondary text-dark border me-1">${k}: ${v}</span>`).join('');
-          let samplesHtml = (f.excerpts || []).slice(0, 3).map(e => `<code class="d-inline-block text-danger bg-danger-subtle px-1 rounded me-1 mb-1" style="font-size:0.75rem;">${e.entity}: "${e.text}"</code>`).join('');
+          let cntBadge = Object.entries(f.counts || {}).map(([k, v]) => `<span class="badge bg-body-secondary text-dark border me-1">${escapeHtml(k)}: ${escapeHtml(v)}</span>`).join('');
+          let samplesHtml = (f.excerpts || []).slice(0, 3).map(e => `<code class="d-inline-block text-danger bg-danger-subtle px-1 rounded me-1 mb-1" style="font-size:0.75rem;">${escapeHtml(e.entity)}: &quot;${escapeHtml(e.text)}&quot;</code>`).join('');
           return `<tr>
-            <td class="font-monospace small fw-bold text-primary">${f.file}</td>
+            <td class="font-monospace small fw-bold text-primary">${escapeHtml(f.file)}</td>
             <td>${cntBadge || '<span class="text-muted small">Clean</span>'}</td>
             <td>${samplesHtml || '<span class="text-muted small">-</span>'}</td>
           </tr>`;
@@ -1791,8 +1792,8 @@
 
         bodyEl.innerHTML = `
           <div class="alert alert-info py-2 small mb-3 d-flex justify-content-between align-items-center">
-            <span><i class="bi bi-shield-check me-2"></i>Last Ingestion Scrub Mode: <strong>${d.pii_mode || 'placeholder'}</strong> (Timestamp: ${d.timestamp || 'N/A'})</span>
-            <span class="badge bg-primary fs-6">${total} Total Entities Scrubbed</span>
+            <span><i class="bi bi-shield-check me-2"></i>Last Ingestion Scrub Mode: <strong>${escapeHtml(d.pii_mode || 'placeholder')}</strong> (Timestamp: ${escapeHtml(d.timestamp || 'N/A')})</span>
+            <span class="badge bg-primary fs-6">${escapeHtml(total)} Total Entities Scrubbed</span>
           </div>
           <div class="mb-3">
             <label class="form-label small fw-bold text-muted">Detected Categories Breakdown:</label>
@@ -1814,10 +1815,10 @@
           </div>
         `;
       } else {
-        bodyEl.innerHTML = `<div class="alert alert-warning small">${json.message || 'No PII audit data recorded yet.'}</div>`;
+        bodyEl.innerHTML = `<div class="alert alert-warning small">${escapeHtml(json.message || 'No PII audit data recorded yet.')}</div>`;
       }
     } catch (e) {
-      bodyEl.innerHTML = `<div class="alert alert-danger small">Error loading PII audit: ${e.message}</div>`;
+      bodyEl.innerHTML = `<div class="alert alert-danger small">Error loading PII audit: ${escapeHtml(e.message)}</div>`;
     }
   }
 
@@ -1845,19 +1846,24 @@
       }
 
       tbody.innerHTML = versions.map(v => {
-        const created = v.created_at ? v.created_at.slice(0, 19).replace('T', ' ') : '-';
-        const sha = v.sha256 ? v.sha256.slice(0, 12) + '...' : '-';
-        const sizeKb = v.size_kb || (v.size_bytes ? Math.round(v.size_bytes / 1024) : 0);
+        const created = escapeHtml(v.created_at ? v.created_at.slice(0, 19).replace('T', ' ') : '-');
+        const sha = escapeHtml(v.sha256 ? v.sha256.slice(0, 12) + '...' : '-');
+        const fullSha = escapeHtml(v.sha256 || '');
+        const safeVerId = escapeHtml(v.version_id || '');
+        const encodedVerId = encodeURIComponent(v.version_id || '');
+        const safeVerTag = escapeHtml(v.version_tag || '');
+        const safeDesc = escapeHtml(v.description || '');
+        const sizeKb = escapeHtml(v.size_kb || (v.size_bytes ? Math.round(v.size_bytes / 1024) : 0));
         const statusBadge = v.is_active
           ? '<span class="badge bg-success"><i class="bi bi-check-circle me-1"></i>Active</span>'
           : '<span class="badge bg-secondary-subtle text-secondary">Archived</span>';
         const actionButtons = v.is_active
           ? `<span class="btn btn-xs btn-light text-success border-0 disabled" title="Active dataset cannot be deleted while in use"><i class="bi bi-check2"></i></span>`
           : `
-            <button type="button" class="btn btn-xs btn-outline-success" onclick="activateVersion('${v.version_id}')" title="Set Active for Training">
+            <button type="button" class="btn btn-xs btn-outline-success btn-activate-version" data-version-id="${safeVerId}" title="Set Active for Training">
               <i class="bi bi-play"></i>
             </button>
-            <button type="button" class="btn btn-xs btn-outline-danger" onclick="deleteSnapshot('${v.version_id}', '${v.version_tag}')" title="Delete from MinIO & Catalog">
+            <button type="button" class="btn btn-xs btn-outline-danger btn-delete-snapshot" data-version-id="${safeVerId}" data-version-tag="${safeVerTag}" title="Delete from MinIO & Catalog">
               <i class="bi bi-trash"></i>
             </button>
           `;
@@ -1865,24 +1871,24 @@
         return `
           <tr>
             <td>
-              <span class="fw-bold text-primary font-monospace">${v.version_tag}</span>
-              <div class="text-muted small text-truncate" style="font-size: 0.75rem; max-width: 280px;" title="${v.description || ''}">${v.description || ''}</div>
+              <span class="fw-bold text-primary font-monospace">${safeVerTag}</span>
+              <div class="text-muted small text-truncate" style="font-size: 0.75rem; max-width: 280px;" title="${safeDesc}">${safeDesc}</div>
             </td>
             <td class="small">
-              <strong>${v.sample_count || 0}</strong> pairs
+              <strong>${escapeHtml(v.sample_count || 0)}</strong> pairs
               <div class="text-muted" style="font-size: 0.72rem;">${sizeKb} KB</div>
             </td>
             <td>
-              <code class="small text-muted" title="${v.sha256 || ''}">${sha}</code>
+              <code class="small text-muted" title="${fullSha}">${sha}</code>
             </td>
             <td class="small text-muted">${created}</td>
             <td>${statusBadge}</td>
             <td class="text-end">
               <div class="btn-group btn-group-sm">
-                <button type="button" class="btn btn-xs btn-outline-info" onclick="viewSnapshotInfo('${v.version_id}')" title="Snapshot Details & Info">
+                <button type="button" class="btn btn-xs btn-outline-info btn-view-snapshot" data-version-id="${safeVerId}" title="Snapshot Details & Info">
                   <i class="bi bi-info-circle"></i> Info
                 </button>
-                <a href="/api/v1/dataset/snapshots/${v.version_id}/download" class="btn btn-xs btn-outline-primary" title="Download .jsonl from MinIO" download>
+                <a href="/api/v1/dataset/snapshots/${encodedVerId}/download" class="btn btn-xs btn-outline-primary" title="Download .jsonl from MinIO" download>
                   <i class="bi bi-download"></i>
                 </a>
                 ${actionButtons}
@@ -1896,14 +1902,26 @@
     }
   }
 
+  document.getElementById('versionTableBody')?.addEventListener('click', (e) => {
+    const viewBtn = e.target.closest('.btn-view-snapshot');
+    if (viewBtn) return viewSnapshotInfo(viewBtn.dataset.versionId);
+    const actBtn = e.target.closest('.btn-activate-version');
+    if (actBtn) return activateVersion(actBtn.dataset.versionId);
+    const delBtn = e.target.closest('.btn-delete-snapshot');
+    if (delBtn) return deleteSnapshot(delBtn.dataset.versionId, delBtn.dataset.versionTag);
+  });
+
   async function checkRagStatus() {
     const badge = document.getElementById('ragStatusBadge');
     if (!badge) return;
     try {
       const res = await fetch('/api/v1/rag/status');
       const json = await res.json();
-      if (json.status === 'success' && json.data) {
+      if (res.ok && json.status === 'success' && json.data) {
         const d = json.data;
+        if (d.warning && window.showSystemWarning) {
+          window.showSystemWarning('Embedding / Vector Store Warning', d.warning);
+        }
         if (d.total_chunks > 0) {
           badge.className = 'badge bg-success-subtle text-success border small';
           badge.textContent = `${d.total_chunks} chunks indexed`;
@@ -1911,10 +1929,19 @@
           badge.className = 'badge bg-warning-subtle text-warning border small';
           badge.textContent = 'Not indexed (0 chunks)';
         }
+      } else {
+        badge.className = 'badge bg-danger-subtle text-danger border small';
+        badge.textContent = 'RAG Backend Error';
+        if (window.showSystemWarning) {
+          window.showSystemWarning('RAG / Embedding Backend Error', json.message || json.detail || 'Vector store status unavailable.');
+        }
       }
     } catch (e) {
-      badge.className = 'badge bg-secondary-subtle text-secondary border small';
-      badge.textContent = 'Standby';
+      badge.className = 'badge bg-danger-subtle text-danger border small';
+      badge.textContent = 'Unavailable';
+      if (window.showSystemWarning) {
+        window.showSystemWarning('RAG / Embedding Backend Unreachable', e.message || 'Could not reach vector store service.');
+      }
     }
   }
 

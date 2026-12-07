@@ -18,14 +18,17 @@ import secrets
 from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime, timezone, timedelta
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from doctune.db.session import SessionLocal, HAS_SQLALCHEMY
-from doctune.db.models import User, UserSession, Project, ProjectMember, ApiKey, ProviderCredential
+from doctune.db.models import User, UserSession, Project, ProjectMember, ApiKey
 from doctune.services.config_service import config_service
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_SECRET = "doctune-default-secure-secret-key-change-in-production"
+PBKDF2_ITERATIONS = 600_000
+LEGACY_PBKDF2_ITERATIONS = 100_000
+MAX_PASSWORD_LENGTH = 256
 
 try:
     from cryptography.fernet import Fernet
@@ -36,17 +39,26 @@ except ImportError:
 
 
 def hash_password(password: str) -> str:
-    """NIST-compliant zero-dependency password hash using PBKDF2-HMAC-SHA256."""
+    """OWASP/NIST-compliant password hash using PBKDF2-HMAC-SHA256 (600,000 iterations)."""
+    if not isinstance(password, str) or len(password) > MAX_PASSWORD_LENGTH:
+        raise ValueError(f"Password must be at most {MAX_PASSWORD_LENGTH} characters long.")
     salt = secrets.token_hex(16)
-    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100000)
-    return f"{salt}${key.hex()}"
+    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${key.hex()}"
 
 
 def verify_password(password: str, hashed: str) -> bool:
-    """Constant-time verification of raw password against salt$hash string."""
+    """Constant-time verification supporting both modern (600k) and legacy (100k) PBKDF2 hashes."""
     try:
-        salt, key_hex = hashed.split("$", 1)
-        key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100000)
+        if not isinstance(password, str) or not password or len(password) > MAX_PASSWORD_LENGTH:
+            return False
+        if hashed.startswith("pbkdf2_sha256$"):
+            _, iter_str, salt, key_hex = hashed.split("$", 3)
+            iterations = int(iter_str)
+        else:
+            salt, key_hex = hashed.split("$", 1)
+            iterations = LEGACY_PBKDF2_ITERATIONS
+        key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations)
         return hmac.compare_digest(key.hex(), key_hex)
     except Exception:
         return False
@@ -153,8 +165,9 @@ class AuthService:
 
         parts = token.split(".", 1)
         if len(parts) != 2:
-            # Fallback to legacy HMAC token check during rolling updates
-            return self._verify_legacy_hmac_token(token)
+            if os.environ.get("DOCTUNE_ALLOW_LEGACY_HMAC_TOKENS", "").strip().lower() in ("true", "1", "yes"):
+                return self._verify_legacy_hmac_token(token)
+            return None
 
         session_id, raw_secret = parts
         token_hash = hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()
@@ -330,9 +343,21 @@ class AuthService:
         if db:
             try:
                 rec = db.query(ApiKey).filter(ApiKey.key_hash == key_hash, ApiKey.revoked_at.is_(None)).first()
-                if rec:
-                    user = db.query(User).filter(User.id == rec.user_id).first()
-                    return user, rec.project_id
+                if not rec:
+                    return None, None
+                now = datetime.now(timezone.utc)
+                if rec.expires_at is not None:
+                    exp = rec.expires_at
+                    if exp.tzinfo is None:
+                        exp = exp.replace(tzinfo=timezone.utc)
+                    if exp <= now:
+                        return None, None
+                user = db.query(User).filter(User.id == rec.user_id).first()
+                if not user or not user.is_active:
+                    return None, None
+                rec.last_used_at = now
+                db.commit()
+                return user, rec.project_id
             finally:
                 if close_session and db:
                     db.close()
@@ -373,49 +398,27 @@ class AuthService:
         return hashlib.sha256(raw.encode("utf-8")).digest()
 
     def encrypt_credential(self, plaintext: str) -> str:
-        """Encrypt third-party API key with Fernet (or HMAC-authenticated keystream)."""
+        """Encrypt third-party API key with Fernet (requires cryptography package)."""
         if not plaintext:
             return ""
+        if not HAS_FERNET or Fernet is None:
+            raise RuntimeError("Fernet encryption requires the 'cryptography' package to be installed.")
         key_32 = self._get_encryption_key()
-        if HAS_FERNET and Fernet:
-            f_key = base64.urlsafe_b64encode(key_32)
-            f = Fernet(f_key)
-            return f.encrypt(plaintext.encode("utf-8")).decode("utf-8")
-
-        # Zero-dependency authenticated encryption fallback
-        nonce = secrets.token_bytes(16)
-        stream_key = hmac.new(key_32, b"stream:" + nonce, hashlib.sha256).digest()
-        cipher_bytes = bytes(b ^ stream_key[i % len(stream_key)] for i, b in enumerate(plaintext.encode("utf-8")))
-        tag = hmac.new(key_32, b"tag:" + nonce + cipher_bytes, hashlib.sha256).digest()[:16]
-        payload = nonce + tag + cipher_bytes
-        return "b64:" + base64.urlsafe_b64encode(payload).decode("utf-8")
+        f_key = base64.urlsafe_b64encode(key_32)
+        f = Fernet(f_key)
+        return f.encrypt(plaintext.encode("utf-8")).decode("utf-8")
 
     def decrypt_credential(self, ciphertext: str) -> str:
-        """Decrypt third-party API key."""
+        """Decrypt third-party API key with Fernet."""
         if not ciphertext:
             return ""
+        if not HAS_FERNET or Fernet is None:
+            raise RuntimeError("Fernet decryption requires the 'cryptography' package to be installed.")
         key_32 = self._get_encryption_key()
-        if HAS_FERNET and Fernet and not ciphertext.startswith("b64:"):
-            try:
-                f_key = base64.urlsafe_b64encode(key_32)
-                f = Fernet(f_key)
-                return f.decrypt(ciphertext.encode("utf-8")).decode("utf-8")
-            except Exception:
-                pass
-
-        # Zero-dependency decrypt fallback
         try:
-            raw_b64 = ciphertext[4:] if ciphertext.startswith("b64:") else ciphertext
-            payload = base64.urlsafe_b64decode(raw_b64.encode("utf-8"))
-            nonce = payload[:16]
-            tag = payload[16:32]
-            cipher_bytes = payload[32:]
-            expected_tag = hmac.new(key_32, b"tag:" + nonce + cipher_bytes, hashlib.sha256).digest()[:16]
-            if not hmac.compare_digest(tag, expected_tag):
-                return ""
-            stream_key = hmac.new(key_32, b"stream:" + nonce, hashlib.sha256).digest()
-            plain_bytes = bytes(b ^ stream_key[i % len(stream_key)] for i, b in enumerate(cipher_bytes))
-            return plain_bytes.decode("utf-8")
+            f_key = base64.urlsafe_b64encode(key_32)
+            f = Fernet(f_key)
+            return f.decrypt(ciphertext.encode("utf-8")).decode("utf-8")
         except Exception:
             return ""
 
@@ -484,7 +487,12 @@ class AuthService:
                     for p in projects
                 ]
 
-            memberships = db.query(ProjectMember).filter(ProjectMember.user_id == user_id).all()
+            memberships = (
+                db.query(ProjectMember)
+                .options(joinedload(ProjectMember.project))
+                .filter(ProjectMember.user_id == user_id)
+                .all()
+            )
             result = []
             for m in memberships:
                 p = m.project
@@ -597,6 +605,8 @@ class AuthService:
             return False, None, "Username must be at least 3 characters long."
         if not password or len(password) < 8:
             return False, None, "Password must be at least 8 characters long."
+        if len(password) > MAX_PASSWORD_LENGTH:
+            return False, None, f"Password must be at most {MAX_PASSWORD_LENGTH} characters long."
 
         close_session = False
         if db is None:
@@ -773,6 +783,8 @@ class AuthService:
             return False, None, "Reset token is missing."
         if not new_password or len(new_password) < 8:
             return False, None, "New password must be at least 8 characters long."
+        if len(new_password) > MAX_PASSWORD_LENGTH:
+            return False, None, f"New password must be at most {MAX_PASSWORD_LENGTH} characters long."
 
         close_session = False
         if db is None:

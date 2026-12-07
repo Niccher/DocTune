@@ -59,7 +59,7 @@ class Job(Base):
     owner_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     run_id = Column(String(64), nullable=True, index=True)
     type = Column(String(32), nullable=False)               # TRAINING, EVAL, DATA_PREP, MERGE, GGUF_EXPORT, DEPLOY
-    status = Column(String(32), default="QUEUED", index=True, nullable=False) # QUEUED, ASSIGNED, RUNNING, SUCCEEDED, FAILED, CANCELLED
+    status = Column(String(32), default="QUEUED", index=True, nullable=False) # QUEUED, ASSIGNED, RUNNING, COMPLETED, FAILED, CANCELLED
     priority = Column(Integer, default=10, nullable=False)
     spec_json = Column(JSON, nullable=True)
     gpu_req = Column(Integer, default=1, nullable=False)
@@ -124,7 +124,15 @@ class ApiKey(Base):
 
     @property
     def is_active(self) -> bool:
-        return self.revoked_at is None
+        if self.revoked_at is not None:
+            return False
+        if self.expires_at is not None:
+            exp = self.expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            if exp <= now_utc():
+                return False
+        return True
 
     project = relationship("Project", back_populates="api_keys")
 

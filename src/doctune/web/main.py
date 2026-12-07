@@ -1,21 +1,50 @@
-import time
+import hmac
+import logging
 import os
+import time
 from contextlib import asynccontextmanager
-from pathlib import Path
+
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse, FileResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from doctune.core.paths import PROJECT_ROOT, WEB_ROOT, ensure_runtime_dirs
-from doctune.web.routers import dashboard, data_prep, datasets, training, models, playground, admin, inference, experiments, auth, landing, rag
-from doctune.services.process_manager import process_mgr
-from doctune.db.session import init_db, SessionLocal
-from doctune.services.storage_service import storage_service
-from doctune.services.redis_subscriber import start_redis_subscriber, stop_redis_subscriber
+from doctune.core.paths import WEB_ROOT, ensure_runtime_dirs
+from doctune.db.session import SessionLocal, init_db
+from doctune.services.auth_service import auth_service
 from doctune.services.config_service import config_service
 from doctune.services.metrics_service import metrics_service
-from doctune.services.auth_service import auth_service
+from doctune.services.process_manager import process_mgr
+from doctune.services.redis_subscriber import start_redis_subscriber, stop_redis_subscriber
+from doctune.services.storage_service import storage_service
+from doctune.web.routers import (
+    admin,
+    auth,
+    dashboard,
+    data_prep,
+    datasets,
+    experiments,
+    inference,
+    landing,
+    models,
+    playground,
+    rag,
+    training,
+)
 from doctune.web.state import state
+
+logger = logging.getLogger("doctune.web.main")
+
+_CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://fonts.googleapis.com; "
+    "font-src 'self' data: https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://fonts.gstatic.com; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self' ws: wss:; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
 
 
 @asynccontextmanager
@@ -53,13 +82,15 @@ async def auth_session_middleware(request: Request, call_next):
     request.state.user = None
     request.state.project_id = "proj_default"
 
+    path = request.url.path
+    auth_header = request.headers.get("Authorization", "")
+    is_v1_api_key_request = path.startswith("/v1/") and auth_header.startswith("Bearer dt_live_")
+
     # 1. Resolve session token
     token = request.cookies.get("doctune_session")
     is_cookie_auth = bool(token)
-    if not token:
-        auth_header = request.headers.get("Authorization", "")
-        if auth_header.startswith("Bearer "):
-            token = auth_header[7:].strip()
+    if not token and not is_v1_api_key_request and auth_header.startswith("Bearer "):
+        token = auth_header[7:].strip()
 
     if token:
         user_id = auth_service.verify_session_token(token)
@@ -79,36 +110,43 @@ async def auth_session_middleware(request: Request, call_next):
 
     # 3. Double-submit CSRF check for mutating cookie-authenticated requests
     if is_cookie_auth and request.method in ("POST", "PUT", "DELETE", "PATCH"):
-        path = request.url.path
         is_csrf_exempt = (
-            path in ("/api/v1/auth/login", "/api/v1/auth/register", "/api/v1/auth/logout", "/api/v1/auth/forgot-password", "/api/v1/auth/reset-password")
+            path in (
+                "/api/v1/auth/login",
+                "/api/v1/auth/register",
+                "/api/v1/auth/logout",
+                "/api/v1/auth/forgot-password",
+                "/api/v1/auth/reset-password",
+            )
             or path.startswith("/v1/")  # External API endpoints
         )
         if not is_csrf_exempt:
             csrf_cookie = request.cookies.get("doctune_csrf")
             csrf_header = request.headers.get("X-CSRF-Token")
-            # If CSRF cookie is set, header must match
-            if csrf_cookie and (not csrf_header or csrf_header != csrf_cookie):
+            if (
+                not csrf_cookie
+                or not csrf_header
+                or not hmac.compare_digest(csrf_cookie, csrf_header)
+            ):
                 return JSONResponse(
                     {"status": "error", "message": "Invalid or missing CSRF token. Please refresh the page."},
                     status_code=403,
                 )
 
-    # 4. Route protection guard when authentication is enabled
+    # 4. Route protection guard & project membership validation when authentication is enabled
     auth_cfg = config_service.get_auth_config()
     if auth_cfg.get("enabled", False):
-        path = request.url.path
         is_exempt = (
-            path.startswith("/static")
+            path.startswith(("/static", "/api/v1/auth"))
             or path in ("/favicon.ico", "/favicon.svg")
             or path in ("/health", "/healthz", "/metrics", "/api/docs", "/api/redoc")
             or path in ("/", "/features", "/security", "/docs", "/documentation")
             or path in ("/login", "/register", "/forgot-password", "/reset-password")
-            or path.startswith("/api/v1/auth")
+            or is_v1_api_key_request
         )
         if not is_exempt and request.state.user is None:
             accept_header = request.headers.get("accept", "")
-            if path.startswith("/api/") or "application/json" in accept_header:
+            if path.startswith(("/api/", "/v1/")) or "application/json" in accept_header:
                 return JSONResponse(
                     {"status": "error", "message": "Authentication required. Please sign in."},
                     status_code=401,
@@ -116,7 +154,41 @@ async def auth_session_middleware(request: Request, call_next):
             query_suffix = f"?next={path}" if path != "/" else ""
             return RedirectResponse(url=f"/login{query_suffix}", status_code=302)
 
+        # Enforce project membership for authenticated non-admin users
+        if (
+            not is_exempt
+            and request.state.user is not None
+            and request.state.user.role != "admin"
+        ):
+            member_role = auth_service.get_user_project_role(request.state.user.id, project_id)
+            if not member_role:
+                return JSONResponse(
+                    {
+                        "status": "error",
+                        "message": f"You do not have access to project '{project_id}'.",
+                    },
+                    status_code=403,
+                )
+
     return await call_next(request)
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    """Attach baseline HTTP security headers to all responses."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Content-Security-Policy", _CONTENT_SECURITY_POLICY)
+
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if request.url.scheme == "https" or forwarded_proto == "https":
+        response.headers.setdefault(
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains",
+        )
+    return response
 
 
 @app.middleware("http")
@@ -188,8 +260,9 @@ async def healthz_check():
             with SessionLocal() as db:
                 db.execute(text("SELECT 1"))
             components["database"] = {"status": "up"}
-        except Exception as e:
-            components["database"] = {"status": "down", "error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Healthz database check failed: %s", e)
+            components["database"] = {"status": "down"}
             is_healthy = False
     else:
         components["database"] = {"status": "sqlite_fallback"}
@@ -201,16 +274,18 @@ async def healthz_check():
         r = redis.from_url(url, socket_connect_timeout=0.5)
         r.ping()
         components["redis"] = {"status": "up"}
-    except Exception as e:
-        components["redis"] = {"status": "down", "note": "in_memory_fallback", "error": str(e)}
+    except Exception as e:  # noqa: BLE001
+        logger.debug("Healthz redis check failed: %s", e)
+        components["redis"] = {"status": "down", "note": "in_memory_fallback"}
 
     # 3. llama.cpp inference check
     try:
         from doctune.services.inference.manager import inference_manager
         health = await inference_manager.get_system_health()
         components["inference"] = health
-    except Exception as e:
-        components["inference"] = {"status": "unavailable", "error": str(e)}
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Healthz inference check failed: %s", e)
+        components["inference"] = {"status": "unavailable"}
 
     status_code = 200 if is_healthy else 503
     return JSONResponse({

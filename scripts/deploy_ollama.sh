@@ -10,7 +10,7 @@
 #
 # Options:
 #   --port <port>         Port to bind Ollama (default: 11434)
-#   --host <host>         Host interface (default: 0.0.0.0)
+#   --host <host>         Host interface (default: 127.0.0.1)
 #   --model <name>        Model to auto-pull (default: qwen2.5:1.5b)
 # ==============================================================================
 set -euo pipefail
@@ -31,7 +31,7 @@ if [ "$ACTION" = "--help" ] || [ "$ACTION" = "-h" ]; then
     echo ""
     echo "Options:"
     echo "  --port <port>         Port to bind Ollama (default: 11434)"
-    echo "  --host <host>         Host interface (default: 0.0.0.0)"
+    echo "  --host <host>         Host interface (default: 127.0.0.1)"
     echo "  --model <name>        Model to pull (default: qwen2.5:1.5b)"
     exit 0
 fi
@@ -59,7 +59,7 @@ LOG_FILE="$OLLAMA_DIR/ollama.log"
 PID_FILE="$OLLAMA_DIR/ollama.pid"
 
 DEFAULT_PORT=11434
-DEFAULT_HOST="0.0.0.0"
+DEFAULT_HOST="127.0.0.1"
 # Verified lightweight default: Qwen 2.5 1.5B fits small CPU VMs effortlessly
 DEFAULT_MODEL="qwen2.5:1.5b"
 
@@ -104,24 +104,14 @@ ensure_ollama() {
         fi
     done
 
-    info "Ollama binary not found on host. Installing official Ollama release..."
-    if command -v curl &>/dev/null; then
-        curl -fsSL https://ollama.com/install.sh | sh || {
-            warn "Standard curl install failed; attempting manual binary download..."
-            TMP_TGZ="/tmp/ollama-linux.tgz"
-            curl -fsSL "https://ollama.com/download/ollama-linux-amd64.tgz" -o "$TMP_TGZ"
-            sudo tar -C /usr/local -xzf "$TMP_TGZ" || tar -C "$HOME/.local" -xzf "$TMP_TGZ"
-            rm -f "$TMP_TGZ"
-        }
-    else
-        err "curl is required to install Ollama. Run: sudo apt-get install -y curl"
-    fi
-
-    if ! command -v ollama &>/dev/null; then
-        err "Failed to install Ollama automatically. Please install manually: https://ollama.com/download"
-    fi
-
-    log "Ollama successfully installed: $(ollama --version 2>/dev/null || echo 'OK')"
+    warn "Ollama binary not found on host."
+    echo ""
+    echo "Please install Ollama manually before running this script:"
+    echo "  Official installer : https://ollama.com/download"
+    echo "  Linux command      : curl -fsSL https://ollama.com/install.sh | sh"
+    echo "  Or run in Docker   : docker compose -f docker-compose.yml --profile ollama up -d"
+    echo ""
+    err "Ollama binary is required on PATH. Refusing to run unverified remote installers or sudo automatically."
 }
 
 # ── Ensure Default Model is Pulled ───────────────────────────────────────────
@@ -208,27 +198,21 @@ print_banner() {
 }
 
 stop_server() {
-    # Check systemd first
-    if command -v systemctl &>/dev/null && systemctl is-active --quiet ollama 2>/dev/null; then
-        info "Stopping Ollama systemd service..."
-        sudo systemctl stop ollama 2>/dev/null || true
-    fi
-
     if [ ! -f "$PID_FILE" ]; then
-        # Check if process is running by name
-        if pgrep -x "ollama" &>/dev/null; then
-            info "Stopping Ollama background process..."
-            pkill -x "ollama" 2>/dev/null || true
-            log "Ollama stopped."
-        else
-            info "No running Ollama PID file or process found."
-        fi
+        info "No DocTune-managed Ollama PID file found at $PID_FILE."
+        info "Refusing to stop unrelated host Ollama daemons automatically (manage systemd/host Ollama separately)."
         return 0
     fi
 
     PID=$(cat "$PID_FILE")
     if ps -p "$PID" &>/dev/null; then
-        info "Stopping Ollama (PID $PID)..."
+        PROC_COMM=$(ps -p "$PID" -o comm= 2>/dev/null | tr -d '[:space:]' || echo "")
+        if [ -n "$PROC_COMM" ] && [ "$PROC_COMM" != "ollama" ]; then
+            warn "PID $PID is '$PROC_COMM' (not 'ollama'); removing stale PID file without killing unrelated process."
+            rm -f "$PID_FILE"
+            return 0
+        fi
+        info "Stopping DocTune-managed Ollama (PID $PID)..."
         kill "$PID" 2>/dev/null || true
         for i in {1..10}; do
             if ! ps -p "$PID" &>/dev/null; then

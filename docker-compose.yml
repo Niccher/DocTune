@@ -1,27 +1,39 @@
 # ==============================================================================
-# DocTune Studio — Multi-Container Distributed Stack
+# DocTune Studio — Multi-Container Distributed Stack (Production Base)
 # ==============================================================================
 # Services:
 #   1. postgres      : PostgreSQL 16 relational database (runs, metrics, metadata)
-#   2. redis         : Redis 7 broker & real-time telemetry Pub/Sub
+#   2. redis         : Redis 7 broker & real-time telemetry Pub/Sub (authenticated)
 #   3. minio         : MinIO S3-compatible object store (raw docs, datasets, weights)
-#   4. web           : FastAPI Studio & AdminLTE v4 UI (port 80)
+#   4. web           : FastAPI Studio & AdminLTE v4 UI (internal port 8000)
 #   5. celery_worker : PyTorch distributed training & data preparation worker
-#   6. dozzle        : Real-time container log viewer & monitoring (port 8888)
+#   5b. celery_beat  : Periodic task scheduler & orphan job reconciliation
+#   6. dozzle        : Real-time container log viewer (opt-in profile: monitoring)
+#   7. ollama        : Optional in-Docker Ollama engine (profile: ollama / local-llm)
+#   8. llama_server  : Optional llama.cpp inference server (profile: inference / local-llm)
+#
+# Production usage (without dev bind-mounts):
+#   docker compose -f docker-compose.yml up -d
+# With NVIDIA GPU acceleration:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+# With Dozzle log monitoring:
+#   docker compose -f docker-compose.yml --profile monitoring up -d
 # ==============================================================================
 
 services:
   # ── 1. PostgreSQL Database ──────────────────────────────────────────────────
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.4-alpine
     container_name: doctune-postgres
     restart: unless-stopped
+    mem_limit: ${POSTGRES_MEM_LIMIT:-1g}
+    cpus: ${POSTGRES_CPUS:-1.0}
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-doctune_studio}
       POSTGRES_USER: ${POSTGRES_USER:-doctune}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-doctune_secure_password_2026}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -35,12 +47,16 @@ services:
 
   # ── 2. Redis Message Broker & Telemetry Pub/Sub ────────────────────────────
   redis:
-    image: redis:7-alpine
+    image: redis:7.4-alpine
     container_name: doctune-redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    mem_limit: ${REDIS_MEM_LIMIT:-512m}
+    cpus: ${REDIS_CPUS:-0.5}
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?set in .env}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?set in .env}
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -54,24 +70,26 @@ services:
 
   # ── 3. MinIO S3 Object Store ────────────────────────────────────────────────
   minio:
-    image: cgr.dev/chainguard/minio:latest
+    image: minio/minio:RELEASE.2025-02-18T16-25-55Z
     container_name: doctune-minio
     restart: unless-stopped
+    mem_limit: ${MINIO_MEM_LIMIT:-1g}
+    cpus: ${MINIO_CPUS:-1.0}
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin_secure_password_2026}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set in .env}
     ports:
-      - "${MINIO_PORT:-9000}:9000"
-      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+      - "127.0.0.1:${MINIO_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
       - minio_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:9000/minio/health/live || curl -f http://127.0.0.1:9000/minio/health/live || minio --version || exit 1"]
-      interval: 5s
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
       timeout: 5s
       retries: 10
-      start_period: 5s
+      start_period: 10s
     networks:
       - doctune-net
 
@@ -80,11 +98,13 @@ services:
     build:
       context: .
       dockerfile: docker/web.Dockerfile
-    image: doctune-web:latest
+    image: doctune-web:${DOCTUNE_IMAGE_TAG:-local}
     container_name: doctune-web
     restart: unless-stopped
+    mem_limit: ${WEB_MEM_LIMIT:-2g}
+    cpus: ${WEB_CPUS:-2.0}
     ports:
-      - "${WEB_PORT:-80}:80"
+      - "${WEB_PORT:-80}:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -93,26 +113,30 @@ services:
       minio:
         condition: service_healthy
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
-      - PORT=80
+      - PORT=8000
       - DOCTUNE_ROOT=/app
       - DOCTUNE_DATA_DIR=/app/var
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:-doctune_secure_password_2026}@postgres:5432/${POSTGRES_DB:-doctune_studio}
-      - DATABASE_URL_SYNC=postgresql+psycopg2://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:-doctune_secure_password_2026}@postgres:5432/${POSTGRES_DB:-doctune_studio}
-      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=${SECRET_KEY:?set in .env}
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/${POSTGRES_DB:-doctune_studio}
+      - DATABASE_URL_SYNC=postgresql+psycopg2://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/${POSTGRES_DB:-doctune_studio}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/0
       - S3_ENDPOINT_URL=http://minio:9000
+      - S3_ACCESS_KEY=${MINIO_ROOT_USER:-minioadmin}
+      - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD:?set in .env}
     volumes:
-      - ./src:/app/src
-      - ./alembic.ini:/app/alembic.ini:ro
-      - ./var:/app/var
+      - var_data:/app/var
       - artifacts_data:/app/var/runs
       - scratch_data:/app/var/scratch
-      - hf_cache:/root/.cache/huggingface
+      - hf_cache:/home/appuser/.cache/huggingface
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:80/health || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -127,9 +151,11 @@ services:
       dockerfile: docker/worker.Dockerfile
       args:
         TARGET_DEVICE: ${TARGET_DEVICE:-auto}
-    image: doctune-celery-worker:latest
+    image: doctune-celery-worker:${DOCTUNE_IMAGE_TAG:-local}
     container_name: doctune-celery-worker
     restart: unless-stopped
+    mem_limit: ${WORKER_MEM_LIMIT:-12g}
+    cpus: ${WORKER_CPUS:-4.0}
     shm_size: '8gb'
     depends_on:
       postgres:
@@ -139,61 +165,79 @@ services:
       minio:
         condition: service_healthy
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       - DOCTUNE_ROOT=/app
       - DOCTUNE_DATA_DIR=/app/var
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:-doctune_secure_password_2026}@postgres:5432/${POSTGRES_DB:-doctune_studio}
-      - DATABASE_URL_SYNC=postgresql+psycopg2://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:-doctune_secure_password_2026}@postgres:5432/${POSTGRES_DB:-doctune_studio}
-      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=${SECRET_KEY:?set in .env}
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/${POSTGRES_DB:-doctune_studio}
+      - DATABASE_URL_SYNC=postgresql+psycopg2://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/${POSTGRES_DB:-doctune_studio}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/0
       - S3_ENDPOINT_URL=http://minio:9000
+      - S3_ACCESS_KEY=${MINIO_ROOT_USER:-minioadmin}
+      - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD:?set in .env}
       - PYTHONUNBUFFERED=1
     volumes:
-      - ./src:/app/src
-      - ./alembic.ini:/app/alembic.ini:ro
-      - ./var:/app/var
+      - var_data:/app/var
       - artifacts_data:/app/var/runs
       - scratch_data:/app/var/scratch
-      - hf_cache:/root/.cache/huggingface
+      - hf_cache:/home/appuser/.cache/huggingface
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "celery", "-A", "doctune.worker.celery_app:app", "inspect", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
     networks:
       - doctune-net
 
   # ── 5b. Celery Beat Scheduler (Periodic Tasks & Orphan Reconciliation) ──────
   celery_beat:
-    image: doctune-celery-worker:latest
+    image: doctune-celery-worker:${DOCTUNE_IMAGE_TAG:-local}
     container_name: doctune-celery-beat
     restart: unless-stopped
-    command: ["celery", "-A", "doctune.worker.celery_app.app", "beat", "--loglevel=info"]
+    mem_limit: ${BEAT_MEM_LIMIT:-512m}
+    cpus: ${BEAT_CPUS:-0.5}
+    command: ["celery", "-A", "doctune.worker.celery_app:app", "beat", "--loglevel=info"]
     depends_on:
       redis:
         condition: service_healthy
       celery_worker:
         condition: service_started
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       - DOCTUNE_ROOT=/app
       - DOCTUNE_DATA_DIR=/app/var
-      - REDIS_URL=redis://redis:6379/0
-      - DATABASE_URL_SYNC=postgresql+psycopg2://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:-doctune_secure_password_2026}@postgres:5432/${POSTGRES_DB:-doctune_studio}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD:?set in .env}@redis:6379/0
+      - DATABASE_URL_SYNC=postgresql+psycopg2://${POSTGRES_USER:-doctune}:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/${POSTGRES_DB:-doctune_studio}
       - PYTHONUNBUFFERED=1
     volumes:
-      - ./src:/app/src
-      - ./var:/app/var
+      - var_data:/app/var
     networks:
       - doctune-net
 
-  # ── 6. Dozzle Real-Time Container Log Viewer & Monitoring ─────────────────
+  # ── 6. Dozzle Real-Time Container Log Viewer & Monitoring (Opt-In) ─────────
   dozzle:
-    image: amir20/dozzle:latest
+    image: amir20/dozzle:v8.10.2
     container_name: doctune-dozzle
     restart: unless-stopped
+    mem_limit: ${DOZZLE_MEM_LIMIT:-256m}
+    cpus: ${DOZZLE_CPUS:-0.5}
+    profiles:
+      - monitoring
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     ports:
-      - "${DOZZLE_PORT:-8888}:8080"
+      - "127.0.0.1:${DOZZLE_PORT:-8888}:8080"
     environment:
       - DOZZLE_LEVEL=info
       - DOZZLE_NO_ANALYTICS=true
@@ -202,14 +246,16 @@ services:
 
   # ── 7. Optional In-Docker Ollama Engine (Synthetic Q&A Teacher) ────────────
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.5.7
     container_name: doctune-ollama
     restart: unless-stopped
+    mem_limit: ${OLLAMA_MEM_LIMIT:-8g}
+    cpus: ${OLLAMA_CPUS:-4.0}
     profiles:
       - ollama
       - local-llm
     ports:
-      - "${OLLAMA_PORT:-11434}:11434"
+      - "127.0.0.1:${OLLAMA_PORT:-11434}:11434"
     volumes:
       - ollama_models:/root/.ollama
     networks:
@@ -217,13 +263,15 @@ services:
 
   # ── 8. llama.cpp Default Inference Server ──────────────────────────────────
   llama_server:
-    image: ghcr.io/ggerganov/llama.cpp:server
+    image: ghcr.io/ggerganov/llama.cpp:server-b4600
     container_name: doctune-llama-server
     restart: unless-stopped
+    mem_limit: ${LLAMA_MEM_LIMIT:-8g}
+    cpus: ${LLAMA_CPUS:-4.0}
     ports:
-      - "${LLAMA_CPP_PORT:-8080}:8080"
+      - "127.0.0.1:${LLAMA_CPP_PORT:-8080}:8080"
     volumes:
-      - ./var/runs:/models
+      - artifacts_data:/models:ro
       - hf_cache:/root/.cache/huggingface
     command: ["--host", "0.0.0.0", "--port", "8080", "-m", "/models/default.gguf"]
     profiles:
@@ -240,6 +288,8 @@ volumes:
     name: doctune_redis_data
   minio_data:
     name: doctune_minio_data
+  var_data:
+    name: doctune_var_data
   scratch_data:
     name: doctune_scratch_data
   artifacts_data:

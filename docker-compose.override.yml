@@ -1,0 +1,25 @@
+# ==============================================================================
+# DocTune Studio — Local Development Override (docker-compose.override.yml)
+# ==============================================================================
+# Automatically merged by `docker compose up` during local development to mount
+# host source code for live editing.
+#
+# For production deployments (immutable image code, no host source mounts), run:
+#   docker compose -f docker-compose.yml up -d
+# ==============================================================================
+
+services:
+  web:
+    volumes:
+      - ./src:/app/src
+      - ./alembic.ini:/app/alembic.ini:ro
+
+  celery_worker:
+    volumes:
+      - ./src:/app/src
+      - ./alembic.ini:/app/alembic.ini:ro
+
+  celery_beat:
+    volumes:
+      - ./src:/app/src
+      - ./alembic.ini:/app/alembic.ini:ro

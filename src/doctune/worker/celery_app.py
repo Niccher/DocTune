@@ -47,12 +47,17 @@ if HAS_CELERY:
             "doctune.worker.celery_app.task_prepare_data": {"queue": "data_prep_queue"},
             "doctune.worker.celery_app.task_build_rag_index": {"queue": "data_prep_queue"},
             "doctune.worker.celery_app.task_download_model": {"queue": "data_prep_queue"},
-            "doctune.worker.celery_app.task_reconcile_orphan_jobs": {"queue": "training_queue"},
+            "doctune.worker.celery_app.task_reconcile_orphan_jobs": {"queue": "maintenance_queue"},
+            "doctune.worker.celery_app.task_cleanup_storage": {"queue": "maintenance_queue"},
         },
         beat_schedule={
             "reconcile-orphan-jobs-every-60s": {
                 "task": "doctune.worker.celery_app.task_reconcile_orphan_jobs",
                 "schedule": 60.0,
+            },
+            "cleanup-storage-hourly": {
+                "task": "doctune.worker.celery_app.task_cleanup_storage",
+                "schedule": 3600.0,
             },
         },
     )
@@ -60,42 +65,142 @@ else:
     app = None
 
 
+_redis_pool = None
+_redis_client = None
+
+
+def get_redis_client():
+    """Return a module-level singleton Redis client backed by a shared ConnectionPool."""
+    global _redis_pool, _redis_client
+    if _redis_client is not None:
+        return _redis_client
+    try:
+        import redis
+        _redis_pool = redis.ConnectionPool.from_url(
+            REDIS_URL,
+            max_connections=32,
+            socket_connect_timeout=1.5,
+            socket_timeout=1.5,
+            decode_responses=True,
+        )
+        _redis_client = redis.Redis(connection_pool=_redis_pool)
+        return _redis_client
+    except Exception as e:
+        logger.debug("Failed creating shared Redis client: %s", e)
+        return None
+
+
 def is_celery_available() -> bool:
     """Check if Celery app is initialized and Redis broker is reachable."""
     if not HAS_CELERY or not app:
         return False
     try:
-        import redis
-        r = redis.Redis.from_url(REDIS_URL, socket_timeout=1.0)
-        return bool(r.ping())
+        r = get_redis_client()
+        return bool(r and r.ping())
     except Exception:
         return False
 
 
 def publish_redis_event(channel: str, event_data: Dict[str, Any]):
-    """Publish a real-time event to a Redis Pub/Sub channel."""
+    """Publish a real-time event to a Redis Pub/Sub channel using the shared pool."""
     try:
-        import redis
-        r = redis.Redis.from_url(REDIS_URL)
-        r.publish(channel, json.dumps(event_data))
+        r = get_redis_client()
+        if r is not None:
+            r.publish(channel, json.dumps(event_data))
     except Exception as e:
         logger.debug("Redis publish skipped or unavailable: %s", e)
 
 
 if HAS_CELERY and app:
-    @app.task(name="doctune.worker.celery_app.task_reconcile_orphan_jobs")
+    @app.task(
+        name="doctune.worker.celery_app.task_reconcile_orphan_jobs",
+        acks_late=True,
+        reject_on_worker_lost=True,
+    )
     def task_reconcile_orphan_jobs():
         """Periodic reaper task marking jobs without heartbeats as FAILED (lost)."""
         from doctune.services.queue_manager import queue_manager
         count = queue_manager.reconcile_orphan_jobs(timeout_sec=300)
         return {"reconciled": count}
 
+    @app.task(
+        name="doctune.worker.celery_app.task_cleanup_storage",
+        acks_late=True,
+        reject_on_worker_lost=True,
+    )
+    def task_cleanup_storage(retention_days: int = 30):
+        """Periodic maintenance task pruning old run artifacts, expired sessions, and unreferenced dataset snapshots."""
+        import shutil
+        from datetime import timedelta
+        from doctune.core.paths import RUNS_DIR, DATASETS_DIR
+        from doctune.db.session import SessionLocal, HAS_SQLALCHEMY
+        from doctune.db.models import Run, UserSession, DatasetVersion, now_utc
+
+        retention = int(os.getenv("DOCTUNE_RETENTION_DAYS", str(retention_days)))
+        cutoff = now_utc() - timedelta(days=max(1, retention))
+
+        pruned_runs = 0
+        pruned_sessions = 0
+        pruned_snapshots = 0
+
+        if HAS_SQLALCHEMY and SessionLocal:
+            try:
+                with SessionLocal() as db:
+                    # 1. Prune expired user sessions
+                    expired_q = db.query(UserSession).filter(UserSession.expires_at < now_utc())
+                    pruned_sessions = expired_q.delete(synchronize_session=False)
+                    db.commit()
+
+                    # 2. Prune old terminal run artifact directories
+                    old_runs = db.query(Run).filter(
+                        Run.status.in_(["COMPLETED", "FAILED", "ABORTED", "CANCELLED"]),
+                        Run.completed_at.isnot(None),
+                        Run.completed_at < cutoff,
+                    ).all()
+                    for r in old_runs:
+                        run_dir = RUNS_DIR / r.id
+                        if run_dir.exists() and run_dir.is_dir():
+                            try:
+                                shutil.rmtree(run_dir)
+                                pruned_runs += 1
+                            except Exception as rm_err:
+                                logger.warning("Failed pruning old run dir %s: %s", run_dir, rm_err)
+
+                    # 3. Prune unreferenced dataset snapshots on disk
+                    versions_dir = DATASETS_DIR / "versions"
+                    if versions_dir.exists() and versions_dir.is_dir():
+                        referenced_names = set()
+                        for dv in db.query(DatasetVersion).all():
+                            if dv.s3_key:
+                                referenced_names.add(Path(dv.s3_key).name)
+                            if dv.sha256:
+                                referenced_names.add(f"{dv.sha256}.jsonl")
+                            if dv.version_tag:
+                                referenced_names.add(f"{dv.version_tag}.jsonl")
+                        for fp in versions_dir.glob("*.jsonl"):
+                            if fp.name not in referenced_names:
+                                try:
+                                    mtime = datetime.fromtimestamp(fp.stat().st_mtime, tz=timezone.utc)
+                                    if mtime < cutoff:
+                                        fp.unlink(missing_ok=True)
+                                        pruned_snapshots += 1
+                                except Exception as snap_err:
+                                    logger.warning("Failed pruning snapshot %s: %s", fp, snap_err)
+            except Exception as ex:
+                logger.error("Storage cleanup task error: %s", ex)
+
+        return {
+            "pruned_runs": pruned_runs,
+            "pruned_sessions": pruned_sessions,
+            "pruned_snapshots": pruned_snapshots,
+        }
+
     @app.task(bind=True, name="doctune.worker.celery_app.task_train_model")
     def task_train_model(self, run_id_or_spec: Any, method: Optional[str] = None, model_id: Optional[str] = None, config_dict: Optional[Dict[str, Any]] = None):
         """Execute QLoRA / LoRA / FFT training inside distributed worker with full artifact and run isolation."""
         import time
         import hashlib
-        from doctune.pipeline.common import Config, PROJECT_ROOT, get_run_artifacts_dir, ARTIFACTS_ROOT
+        from doctune.pipeline.common import Config, get_run_artifacts_dir
         from doctune.db.session import SessionLocal
         from doctune.db.models import Run, Job, MetricPoint, Checkpoint, now_utc
         from doctune.services.storage_service import storage_service
@@ -213,12 +318,13 @@ if HAS_CELERY and app:
                         self.run_id = run_id_cb
                         self.job_id = job_id_cb
                         self.last_heartbeat = time.time()
+                        self.cancelled = False
 
                     def on_log(self, args, state_hf, control, logs=None, **kwargs):
-                        if logs and "loss" in logs:
+                        if logs and ("loss" in logs or "eval_loss" in logs):
                             try:
                                 step = int(state_hf.global_step)
-                                loss = float(logs["loss"])
+                                loss = float(logs["loss"]) if "loss" in logs else None
                                 epoch = float(state_hf.epoch or 0.0)
                                 eval_loss = float(logs["eval_loss"]) if "eval_loss" in logs else None
 
@@ -226,15 +332,22 @@ if HAS_CELERY and app:
                                     "type": "metric",
                                     "data": {
                                         "step": step,
-                                        "loss": round(loss, 4),
+                                        "loss": round(loss, 4) if loss is not None else None,
                                         "eval_loss": round(eval_loss, 4) if eval_loss is not None else None,
                                         "epoch": round(epoch, 4),
                                     },
                                 })
-                                mp = MetricPoint(run_id=self.run_id, step=step, epoch=epoch, loss=loss, eval_loss=eval_loss)
+                                mp = MetricPoint(
+                                    run_id=self.run_id,
+                                    step=step,
+                                    epoch=epoch,
+                                    loss=loss if loss is not None else (eval_loss if eval_loss is not None else 0.0),
+                                    eval_loss=eval_loss,
+                                )
                                 db.add(mp)
                                 db.commit()
                             except Exception as ex:
+                                db.rollback()
                                 logger.debug("Failed saving metric point: %s", ex)
 
                     def on_step_end(self, args, state_hf, control, **kwargs):
@@ -247,10 +360,10 @@ if HAS_CELERY and app:
 
                         # Check cooperative cancellation signal from Redis (B-08)
                         try:
-                            import redis
-                            r = redis.Redis.from_url(REDIS_URL, socket_timeout=0.5)
-                            if r.get(f"cancel:{self.run_id}"):
+                            r = get_redis_client()
+                            if r and r.get(f"cancel:{self.run_id}"):
                                 logger.warning("Cancellation signal received for run '%s'. Halting training.", self.run_id)
+                                self.cancelled = True
                                 control.should_training_stop = True
                                 control.should_save = True
                         except Exception:
@@ -268,6 +381,33 @@ if HAS_CELERY and app:
                 resume_from_checkpoint=resume_ckpt,
                 job_id=job.id if job else None,
             )
+
+            # Check if training was cooperatively cancelled
+            was_cancelled = any(getattr(cb, "cancelled", False) for cb in cb_list)
+            if not was_cancelled:
+                try:
+                    r = get_redis_client()
+                    if r and r.get(f"cancel:{run_id}"):
+                        was_cancelled = True
+                except Exception:
+                    pass
+
+            if was_cancelled:
+                if run:
+                    run.status = "ABORTED"
+                    run.completed_at = now_utc()
+                if job:
+                    job.status = "CANCELLED"
+                    job.finished_at = now_utc()
+                db.commit()
+                cancel_msg = f"--- [ABORTED] Training run {run_id} was cooperatively cancelled ---"
+                publish_redis_event(f"run:{run_id}:stream", {
+                    "type": "status",
+                    "status": "ABORTED",
+                    "line": cancel_msg,
+                    "message": cancel_msg,
+                })
+                return {"status": "cancelled", "run_id": run_id}
 
             # 6. Upload isolated artifacts to S3 under runs/<run_id>/ (B-01)
             if output_dir.exists():
@@ -305,7 +445,7 @@ if HAS_CELERY and app:
                     db.add(ckpt)
 
             if job:
-                job.status = "SUCCEEDED"
+                job.status = "COMPLETED"
                 job.finished_at = now_utc()
 
             db.commit()
@@ -353,6 +493,7 @@ if HAS_CELERY and app:
             return {"status": "success", "run_id": run_id, "output_dir": str(output_dir)}
 
         except Exception as e:
+            db.rollback()
             logger.error("Training task failed for run '%s': %s", run_id, e)
             from doctune.pipeline.errors import classify_training_error
             diag = classify_training_error(e, {"model_id": model_id})
@@ -408,7 +549,12 @@ if HAS_CELERY and app:
 
 
 
-    @app.task(bind=True, name="doctune.worker.celery_app.task_prepare_data")
+    @app.task(
+        bind=True,
+        name="doctune.worker.celery_app.task_prepare_data",
+        acks_late=True,
+        reject_on_worker_lost=True,
+    )
     def task_prepare_data(
         self,
         run_id: str,
@@ -471,12 +617,17 @@ if HAS_CELERY and app:
             raise e
 
 
-    @app.task(bind=True, name="doctune.worker.celery_app.task_merge_adapters")
+    @app.task(
+        bind=True,
+        name="doctune.worker.celery_app.task_merge_adapters",
+        acks_late=True,
+        reject_on_worker_lost=True,
+    )
     def task_merge_adapters(self, run_id: str, adapter_dir: str, export_dir: str, model_id: str):
         """Execute adapter merge into base model inside distributed worker."""
         from doctune.pipeline.merge_adapters import run_merge
         from pathlib import Path
-        from datetime import datetime, timezone
+        from datetime import timezone
         from doctune.db.session import SessionLocal
         from doctune.db.models import Run, Checkpoint, now_utc
         from doctune.services.storage_service import storage_service
@@ -555,6 +706,8 @@ if HAS_CELERY and app:
             return {"status": "success", "run_id": run_id, "export_dir": export_dir}
         except Exception as e:
             logger.error("Merge task failed: %s", e)
+            if db:
+                db.rollback()
             if db and run:
                 run.status = "FAILED"
                 run.error_message = str(e)
@@ -574,7 +727,12 @@ if HAS_CELERY and app:
                 db.close()
 
 
-    @app.task(bind=True, name="doctune.worker.celery_app.task_export_gguf")
+    @app.task(
+        bind=True,
+        name="doctune.worker.celery_app.task_export_gguf",
+        acks_late=True,
+        reject_on_worker_lost=True,
+    )
     def task_export_gguf(self, run_id: str, model_dir: str, export_dir: str, model_name: str, quantization: str):
         """Execute GGUF model conversion and Ollama Modelfile generation inside distributed worker."""
         from doctune.pipeline.export_gguf import run_conversion
@@ -629,7 +787,7 @@ if HAS_CELERY and app:
         from doctune.pipeline.train_dpo import train_dpo
         from pathlib import Path
         from doctune.db.session import SessionLocal
-        from doctune.db.models import Run, MetricPoint, Checkpoint, now_utc
+        from doctune.db.models import Run, MetricPoint, now_utc
         from doctune.services.storage_service import storage_service
 
         db = SessionLocal() if SessionLocal else None
@@ -657,21 +815,35 @@ if HAS_CELERY and app:
 
                 class CeleryDPOCallback(TrainerCallback):
                     def on_log(self, args, state_hf, control, logs=None, **kwargs):
-                        if logs and "loss" in logs:
+                        if logs and ("loss" in logs or "eval_loss" in logs):
                             try:
                                 step = int(state_hf.global_step)
-                                loss = float(logs["loss"])
+                                loss = float(logs["loss"]) if "loss" in logs else None
+                                eval_loss = float(logs["eval_loss"]) if "eval_loss" in logs else None
                                 epoch = float(state_hf.epoch or 0.0)
                                 publish_redis_event(f"run:{run_id}:stream", {
                                     "type": "metric",
-                                    "data": {"step": step, "loss": round(loss, 4), "epoch": round(epoch, 4)},
+                                    "data": {
+                                        "step": step,
+                                        "loss": round(loss, 4) if loss is not None else None,
+                                        "eval_loss": round(eval_loss, 4) if eval_loss is not None else None,
+                                        "epoch": round(epoch, 4),
+                                    },
                                 })
                                 if db:
-                                    mp = MetricPoint(run_id=run_id, step=step, epoch=epoch, loss=loss)
+                                    mp = MetricPoint(
+                                        run_id=run_id,
+                                        step=step,
+                                        epoch=epoch,
+                                        loss=loss if loss is not None else (eval_loss if eval_loss is not None else 0.0),
+                                        eval_loss=eval_loss,
+                                    )
                                     db.add(mp)
                                     db.commit()
-                            except Exception:
-                                pass
+                            except Exception as ex:
+                                if db:
+                                    db.rollback()
+                                logger.debug("Failed saving DPO metric point: %s", ex)
                 cb_list.append(CeleryDPOCallback())
             except Exception:
                 pass
@@ -705,6 +877,8 @@ if HAS_CELERY and app:
             return {"status": "success", "run_id": run_id, "output_dir": str(out_p)}
         except Exception as e:
             logger.error("DPO training task failed: %s", e)
+            if db:
+                db.rollback()
             if db and run:
                 run.status = "FAILED"
                 run.error_message = str(e)
@@ -723,7 +897,12 @@ if HAS_CELERY and app:
                 db.close()
 
 
-    @app.task(bind=True, name="doctune.worker.celery_app.task_download_model")
+    @app.task(
+        bind=True,
+        name="doctune.worker.celery_app.task_download_model",
+        acks_late=True,
+        reject_on_worker_lost=True,
+    )
     def task_download_model(self, model_id: str):
         """Pre-download model weights and tokenizer into the shared Hugging Face cache."""
         import os
@@ -755,7 +934,7 @@ if HAS_CELERY and app:
                 snapshot_download(repo_id=model_id, token=token)
             except ImportError:
                 from transformers import AutoTokenizer, AutoModelForCausalLM
-                tok = AutoTokenizer.from_pretrained(model_id, token=token, trust_remote_code=True)
+                AutoTokenizer.from_pretrained(model_id, token=token, trust_remote_code=False)
                 publish_redis_event(f"download:{model_id}", {
                     "type": "log",
                     "status": "DOWNLOADING",
@@ -766,11 +945,12 @@ if HAS_CELERY and app:
                 model = AutoModelForCausalLM.from_pretrained(
                     model_id,
                     token=token,
-                    trust_remote_code=True,
+                    trust_remote_code=False,
                     low_cpu_mem_usage=True,
                 )
                 del model
-                import gc; gc.collect()
+                import gc
+                gc.collect()
 
             done_msg = f"--- [COMPLETED] Model {model_id} downloaded and cached on disk ---"
             publish_redis_event(f"download:{model_id}", {
@@ -793,7 +973,12 @@ if HAS_CELERY and app:
             })
             raise e
 
-    @app.task(bind=True, name="doctune.worker.celery_app.task_build_rag_index")
+    @app.task(
+        bind=True,
+        name="doctune.worker.celery_app.task_build_rag_index",
+        acks_late=True,
+        reject_on_worker_lost=True,
+    )
     def task_build_rag_index(self, project_id: Optional[str] = "proj_default"):
         """Background Celery task parsing all enterprise documents and building embedded ChromaDB index."""
         from doctune.services.rag_service import rag_service

@@ -1,33 +1,79 @@
 """
 pipeline/rag/retriever.py
 -------------------------
-Hybrid dense (ChromaDB) + sparse (keyword frequency) retriever with
-Reciprocal Rank Fusion (RRF), citation tracking, and grounded prompt assembly.
+Hybrid dense (ChromaDB) + sparse (corpus-level Okapi BM25) retriever with
+true Reciprocal Rank Fusion (RRF: 1/(60+r_dense) + 1/(60+r_bm25)),
+strict min_score gating, citation tracking, and grounded prompt assembly.
 """
 
-import re
 import logging
-from typing import List, Dict, Any, Tuple, Optional
+import math
+import re
+from collections import Counter
+from typing import Any, Dict, List, Optional, Tuple
 
 from doctune.pipeline.rag.chroma_store import ChromaVectorStore, chroma_store
 
 logger = logging.getLogger("doctune.rag.retriever")
 
+RRF_K = 60
+
+
+def tokenize_words(text: str) -> List[str]:
+    """Word-boundary lowercase tokenizer for BM25 scoring."""
+    if not text:
+        return []
+    return re.findall(r"\b\w+\b", text.lower())
+
+
+def compute_bm25_scores(
+    query: str,
+    documents: List[str],
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> List[float]:
+    """
+    Compute corpus-level Okapi BM25 relevance scores for `query` against `documents`.
+    Returns a list of non-negative float scores aligned with `documents`.
+    """
+    if not documents:
+        return []
+    query_tokens = tokenize_words(query)
+    if not query_tokens:
+        return [0.0] * len(documents)
+
+    tokenized_docs = [tokenize_words(doc) for doc in documents]
+    n_docs = len(tokenized_docs)
+    avgdl = sum(len(d) for d in tokenized_docs) / max(1, n_docs)
+
+    doc_freqs: Dict[str, int] = {}
+    for doc_tokens in tokenized_docs:
+        for term in set(doc_tokens):
+            doc_freqs[term] = doc_freqs.get(term, 0) + 1
+
+    scores: List[float] = []
+    for doc_tokens in tokenized_docs:
+        tf = Counter(doc_tokens)
+        dl = len(doc_tokens)
+        score = 0.0
+        for term in query_tokens:
+            freq = tf.get(term, 0)
+            if freq == 0:
+                continue
+            df = doc_freqs.get(term, 0)
+            idf = math.log((n_docs - df + 0.5) / (df + 0.5) + 1.0)
+            denom = freq + k1 * (1.0 - b + b * (dl / max(1.0, avgdl)))
+            score += idf * (freq * (k1 + 1.0)) / denom
+        scores.append(score)
+
+    return scores
+
 
 class RAGRetriever:
-    """Orchestrates hybrid retrieval and context packing for chat completions."""
+    """Orchestrates hybrid dense + BM25 retrieval with true RRF and strict gating."""
 
     def __init__(self, vector_store: Optional[ChromaVectorStore] = None):
         self.store = vector_store or chroma_store
-
-    def _sparse_keyword_score(self, query: str, text: str) -> float:
-        """Compute term-matching overlap score between query and document text."""
-        query_words = set(re.findall(r"\w+", query.lower()))
-        if not query_words:
-            return 0.0
-        text_lower = text.lower()
-        matches = sum(1 for w in query_words if w in text_lower)
-        return matches / max(1, len(query_words))
 
     def retrieve(
         self,
@@ -38,36 +84,88 @@ class RAGRetriever:
     ) -> List[Dict[str, Any]]:
         """
         Execute hybrid search:
-        1. Fetch candidates from embedded ChromaDB (dense cosine similarity).
-        2. Score candidates with sparse keyword matching.
-        3. Fuse scores via Reciprocal Rank Fusion (RRF) and filter by min_score.
+        1. Fetch dense candidates from ChromaDB.
+        2. Score candidates using corpus-level Okapi BM25 with word-boundary tokenization.
+        3. Fuse dense and BM25 rankings via true Reciprocal Rank Fusion:
+           RRF = 1 / (60 + r_dense) + 1 / (60 + r_bm25)
+        4. Apply strict min_score gating (returns [] if no candidates pass).
         """
         if not query or not query.strip():
             return []
 
-        # 1. Fetch dense candidates (fetch 2x top_k to re-rank)
-        fetch_k = max(top_k * 2, 6)
+        fetch_k = max(top_k * 3, 10)
         dense_hits = self.store.query_similar(query_text=query, project_id=project_id, top_k=fetch_k)
 
         if not dense_hits:
             return []
 
-        # 2. Score sparse keywords
-        fused = []
-        for rank, hit in enumerate(dense_hits):
-            sparse_score = self._sparse_keyword_score(query, hit["text"])
-            dense_sim = hit["similarity"]
-            # Reciprocal Rank Fusion + weighted linear combination
-            rrf_score = (1.0 / (60 + rank)) + (dense_sim * 0.7) + (sparse_score * 0.3)
-            hit["hybrid_score"] = round(rrf_score, 4)
-            hit["sparse_score"] = round(sparse_score, 4)
+        # Build corpus-level BM25 scores across all stored chunks when available,
+        # falling back to the dense candidate pool if the store does not expose all chunks.
+        corpus_chunks = self.store.get_all_chunks(project_id=project_id, limit=500)
+        by_id: Dict[str, Dict[str, Any]] = {}
+        dense_rank_map: Dict[str, int] = {}
+
+        for rank_idx, hit in enumerate(dense_hits, start=1):
+            cid = hit["id"]
+            by_id[cid] = dict(hit)
+            dense_rank_map[cid] = rank_idx
+
+        if corpus_chunks:
+            corpus_ids = [c["id"] for c in corpus_chunks]
+            corpus_texts = [c["text"] for c in corpus_chunks]
+            bm25_raw = compute_bm25_scores(query, corpus_texts)
+            bm25_by_id = dict(zip(corpus_ids, bm25_raw, strict=True))
+            # Also include high-BM25 chunks not in dense top-fetch_k
+            for c, b_score in zip(corpus_chunks, bm25_raw, strict=True):
+                cid = c["id"]
+                if cid not in by_id and b_score > 0.0:
+                    by_id[cid] = {
+                        "id": cid,
+                        "text": c["text"],
+                        "metadata": c.get("metadata", {}),
+                        "distance": 1.0,
+                        "similarity": 0.0,
+                    }
+        else:
+            cand_ids = list(by_id.keys())
+            cand_texts = [by_id[cid]["text"] for cid in cand_ids]
+            bm25_raw = compute_bm25_scores(query, cand_texts)
+            bm25_by_id = dict(zip(cand_ids, bm25_raw, strict=True))
+
+        # Rank all candidates by BM25 score (1-based)
+        bm25_sorted_ids = sorted(
+            by_id.keys(),
+            key=lambda cid: bm25_by_id.get(cid, 0.0),
+            reverse=True,
+        )
+        bm25_rank_map = {cid: r for r, cid in enumerate(bm25_sorted_ids, start=1)}
+
+        fallback_dense_rank = len(dense_hits) + 1
+        fused: List[Dict[str, Any]] = []
+
+        for cid, hit in by_id.items():
+            r_dense = dense_rank_map.get(cid, fallback_dense_rank)
+            bm25_score = bm25_by_id.get(cid, 0.0)
+            r_bm25 = bm25_rank_map[cid]
+
+            rrf_score = (1.0 / (RRF_K + r_dense)) + (1.0 / (RRF_K + r_bm25))
+            bm25_norm = bm25_score / (bm25_score + 1.5) if bm25_score > 0.0 else 0.0
+            hit["rrf_score"] = round(rrf_score, 6)
+            hit["hybrid_score"] = round(rrf_score, 6)
+            hit["bm25_score"] = round(bm25_score, 4)
+            hit["sparse_score"] = round(bm25_norm, 4)
+            hit["dense_rank"] = r_dense
+            hit["bm25_rank"] = r_bm25
             fused.append(hit)
 
-        # 3. Sort by hybrid score and take top_k
-        fused.sort(key=lambda x: x["hybrid_score"], reverse=True)
-        results = [h for h in fused if h["similarity"] >= min_score or h["sparse_score"] >= 0.4][:top_k]
+        fused.sort(key=lambda x: (x["rrf_score"], x["similarity"], x["bm25_score"]), reverse=True)
 
-        return results or fused[:top_k]
+        # Strict min_score gating: return [] if no candidate meets relevance threshold
+        gated = [
+            h for h in fused
+            if max(h.get("similarity", 0.0), h.get("sparse_score", 0.0)) >= min_score
+        ]
+        return gated[:top_k]
 
     def assemble_context(
         self,
@@ -130,7 +228,6 @@ class RAGRetriever:
             return messages, []
 
         augmented = list(messages)
-        # Check if an existing system message exists
         system_idx = next((i for i, m in enumerate(augmented) if m.get("role") == "system"), None)
 
         if system_idx is not None:

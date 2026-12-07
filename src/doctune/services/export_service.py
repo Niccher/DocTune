@@ -7,18 +7,15 @@ quantizing to GGUF format, generating custom Ollama Modelfiles, and registering
 the export in the platform checkpoint registry.
 """
 
-import os
-import sys
 import json
 import time
-import shutil
 import logging
 from pathlib import Path
 from typing import Dict, Any, Optional
 
 from doctune.core.paths import OUTPUT_GGUF_DIR, PROJECT_ROOT, RUNS_DIR
 from doctune.pipeline.common import Config
-from doctune.pipeline.export_gguf import run_conversion, detect_chat_template, generate_ollama_modelfile
+from doctune.pipeline.export_gguf import run_conversion
 
 logger = logging.getLogger("doctune.export_service")
 
@@ -162,11 +159,10 @@ class ExportService:
                 from doctune.pipeline.merge_adapters import run_merge
                 run_merge(source_dir, merged_dir, base_model_id)
             except Exception as e:
-                logger.warning("Dynamic PEFT merge encountered an issue: %s. Using standalone fallback packaging.", e)
-                # Standalone fallback: copy adapter and tokenizer files
-                for item in source_dir.glob("*"):
-                    if item.is_file():
-                        shutil.copy2(item, merged_dir / item.name)
+                logger.error("PEFT adapter merge failed for %s (%s): %s", source_dir, base_model_id, e)
+                raise RuntimeError(
+                    f"Adapter merge failed for base model '{base_model_id}': {e}"
+                ) from e
 
         # Run GGUF conversion & Modelfile generation
         conversion_result = run_conversion(
@@ -175,6 +171,10 @@ class ExportService:
             model_name=safe_name,
             quantization=quantization,
         )
+
+        if conversion_result.get("status") != "success" or not conversion_result.get("gguf_path"):
+            err_msg = conversion_result.get("error") or "GGUF conversion failed"
+            raise RuntimeError(err_msg)
 
         gguf_path = Path(conversion_result["gguf_path"])
         modelfile_path = Path(conversion_result["modelfile_path"])
@@ -190,21 +190,20 @@ class ExportService:
             from doctune.db.session import SessionLocal
             from doctune.db.models import Checkpoint
             if SessionLocal:
-                db = SessionLocal()
-                ckpt_id = f"ckpt_gguf_{safe_name}_{int(time.time())}"
-                new_ckpt = Checkpoint(
-                    id=ckpt_id,
-                    project_id="proj_default",
-                    run_id=run_id,
-                    name=f"{safe_name} ({quantization.upper()})",
-                    adapter_type="gguf",
-                    base_model=base_model_id,
-                    disk_path=str(gguf_path),
-                    size_mb=size_mb,
-                )
-                db.add(new_ckpt)
-                db.commit()
-                db.close()
+                with SessionLocal() as db:
+                    ckpt_id = f"ckpt_gguf_{safe_name}_{int(time.time())}"
+                    new_ckpt = Checkpoint(
+                        id=ckpt_id,
+                        project_id="proj_default",
+                        run_id=run_id,
+                        name=f"{safe_name} ({quantization.upper()})",
+                        adapter_type="gguf",
+                        base_model=base_model_id,
+                        disk_path=str(gguf_path),
+                        size_mb=size_mb,
+                    )
+                    db.add(new_ckpt)
+                    db.commit()
         except Exception as ex:
             logger.debug("Database checkpoint registration notice: %s", ex)
 

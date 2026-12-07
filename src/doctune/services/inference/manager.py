@@ -11,9 +11,8 @@ import time
 import logging
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, AsyncGenerator
-from pathlib import Path
 
-from doctune.pipeline.common import PROJECT_ROOT, Config
+from doctune.pipeline.common import Config
 from doctune.services.inference.base import InferenceBackend
 from doctune.services.inference.llamacpp_backend import LlamaCppBackend
 from doctune.services.inference.ollama_backend import OllamaBackend
@@ -70,15 +69,24 @@ class InferenceManager:
         key_hash = hashlib.sha256(clean_token.encode("utf-8")).hexdigest()
 
         if SessionLocal:
-            db = SessionLocal()
-            try:
+            with SessionLocal() as db:
                 ak = db.query(ApiKey).filter(ApiKey.key_hash == key_hash, ApiKey.revoked_at.is_(None)).first()
                 if ak:
-                    ak.last_used_at = datetime.now(timezone.utc)
+                    now = datetime.now(timezone.utc)
+                    if ak.expires_at is not None:
+                        exp = ak.expires_at
+                        if exp.tzinfo is None:
+                            exp = exp.replace(tzinfo=timezone.utc)
+                        if exp <= now:
+                            return None
+                    from doctune.db.models import User
+                    owner = db.query(User).filter(User.id == ak.user_id).first()
+                    if owner is not None and not owner.is_active:
+                        return None
+                    ak.last_used_at = now
                     db.commit()
+                    db.refresh(ak)
                     return ak
-            finally:
-                db.close()
         return None
 
     def list_available_models(self) -> List[Dict[str, Any]]:
@@ -99,22 +107,21 @@ class InferenceManager:
         # 2. Checkpoints from database
         if SessionLocal:
             try:
-                db = SessionLocal()
-                ckpts = db.query(Checkpoint).all()
-                for c in ckpts:
-                    models.append({
-                        "id": c.id,
-                        "name": c.name,
-                        "object": "model",
-                        "created": int(c.created_at.timestamp()) if c.created_at else now_ts,
-                        "owned_by": "doctune",
-                        "type": c.adapter_type or "adapter",
-                        "base_model": c.base_model or cfg.model_id,
-                        "disk_path": c.disk_path,
-                    })
-                db.close()
-            except Exception:
-                pass
+                with SessionLocal() as db:
+                    ckpts = db.query(Checkpoint).all()
+                    for c in ckpts:
+                        models.append({
+                            "id": c.id,
+                            "name": c.name,
+                            "object": "model",
+                            "created": int(c.created_at.timestamp()) if c.created_at else now_ts,
+                            "owned_by": "doctune",
+                            "type": c.adapter_type or "adapter",
+                            "base_model": c.base_model or cfg.model_id,
+                            "disk_path": c.disk_path,
+                        })
+            except Exception as ex:
+                logger.debug("Failed listing checkpoints from DB: %s", ex)
 
         # 3. Local checkpoint output dirs if not in DB
         for path, name, typ in [
@@ -146,15 +153,14 @@ class InferenceManager:
         # Check DB checkpoints
         if SessionLocal:
             try:
-                db = SessionLocal()
-                ckpt = db.query(Checkpoint).filter(Checkpoint.id == requested_model).first()
-                if ckpt:
-                    base = ckpt.base_model or cfg.model_id
-                    adapter = ckpt.disk_path if ckpt.adapter_type in ("qlora", "lora") else None
-                    return base, adapter
-                db.close()
-            except Exception:
-                pass
+                with SessionLocal() as db:
+                    ckpt = db.query(Checkpoint).filter(Checkpoint.id == requested_model).first()
+                    if ckpt:
+                        base = ckpt.base_model or cfg.model_id
+                        adapter = ckpt.disk_path if ckpt.adapter_type in ("qlora", "lora") else None
+                        return base, adapter
+            except Exception as ex:
+                logger.debug("Failed resolving checkpoint '%s' from DB: %s", requested_model, ex)
 
         if requested_model == "doctune-merged":
             return str(cfg.output_merged), None

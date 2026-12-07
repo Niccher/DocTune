@@ -22,39 +22,41 @@ theme:
     - navigation.expand
     - content.code.copy
 
+docs_dir: docs
+
 nav:
-  - Home: README.md
-  - Engineering Hub: docs/README.md
+  - Engineering Hub: README.md
   - Operator Guide:
-      - Setup and Run: docs/user/setup-and-run.md
-      - Configuration: docs/user/configuration.md
-      - ML Hyperparameters & Actions: docs/user/hyperparameters-and-pipeline-actions.md
-      - Troubleshooting: docs/user/troubleshooting.md
+      - Setup and Run: user/setup-and-run.md
+      - Configuration: user/configuration.md
+      - ML Hyperparameters & Actions: user/hyperparameters-and-pipeline-actions.md
+      - Troubleshooting: user/troubleshooting.md
   - Architecture:
-      - System Overview: docs/architecture/overview.md
-      - Communication & Sequences: docs/architecture/communication.md
-      - Data & Storage: docs/architecture/data-and-storage.md
-      - Deployment (Local & GCP): docs/architecture/deployment.md
-      - Threat Model: docs/architecture/threat-model.md
+      - System Overview: architecture/overview.md
+      - Communication & Sequences: architecture/communication.md
+      - Data & Storage: architecture/data-and-storage.md
+      - Deployment (Local & GCP): architecture/deployment.md
+      - Threat Model: architecture/threat-model.md
   - API Specifications:
-      - REST & WebSocket Contract: docs/api/contract.md
+      - REST & WebSocket Contract: api/contract.md
   - Services:
-      - FastAPI Web Studio: docs/services/fastapi.md
-      - Celery ML Worker: docs/services/celery-worker.md
-      - MinIO Object Store: docs/services/minio-storage.md
+      - FastAPI Web Studio: services/fastapi.md
+      - Celery ML Worker: services/celery-worker.md
+      - MinIO Object Store: services/minio-storage.md
   - Engineering & Quality:
-      - Local Development: docs/engineering/local-development.md
-      - Making Changes: docs/engineering/making-changes.md
-      - Database Architecture: docs/engineering/database.md
-      - Testing Guide: docs/engineering/testing.md
-      - Security Controls: docs/engineering/security.md
+      - Local Development: engineering/local-development.md
+      - Making Changes: engineering/making-changes.md
+      - Database Architecture: engineering/database.md
+      - Testing Guide: engineering/testing.md
+      - Security Controls: engineering/security.md
   - Runbooks:
-      - Container Restarts: docs/runbooks/restart.md
-      - Backup & Disaster Recovery: docs/runbooks/backup-and-restore.md
+      - Container Restarts: runbooks/restart.md
+      - Backup & Disaster Recovery: runbooks/backup-and-restore.md
   - Architecture Decisions (ADRs):
-      - 0001 Distributed Celery Workers: docs/adr/0001-distributed-celery-worker-architecture.md
-      - 0002 MinIO S3 Object Storage: docs/adr/0002-s3-minio-artifact-storage.md
-      - 0003 Redis PubSub Telemetry: docs/adr/0003-redis-pubsub-telemetry-streaming.md
+      - 0001 Distributed Celery Workers: adr/0001-distributed-celery-worker-architecture.md
+      - 0002 MinIO S3 Object Storage: adr/0002-s3-minio-artifact-storage.md
+      - 0003 Redis PubSub Telemetry: adr/0003-redis-pubsub-telemetry-streaming.md
+      - 0004 Embedded ChromaDB RAG: adr/0004-embedded-chromadb-rag-architecture.md
 
 markdown_extensions:
   - admonition

@@ -64,19 +64,41 @@ class TestExportGGUF(unittest.TestCase):
             self.assertFalse(res["is_adapter"])
             self.assertEqual(res["source_dir"], merged_dir)
 
+    def _fake_run_conversion(self, model_dir, export_dir, model_name, quantization):
+        """Simulate a successful llama.cpp conversion writing a valid GGUF header + Modelfile."""
+        from doctune.pipeline.export_gguf import detect_chat_template, generate_ollama_modelfile
+        export_dir = Path(export_dir)
+        export_dir.mkdir(parents=True, exist_ok=True)
+        gguf_path = export_dir / f"{model_name}-{quantization.lower()}.gguf"
+        gguf_path.write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 64)
+        template_info = detect_chat_template(Path(model_dir))
+        modelfile_path = export_dir / "Modelfile"
+        modelfile_path.write_text(generate_ollama_modelfile(gguf_path.name, template_info), encoding="utf-8")
+        run_script_path = export_dir / "run_ollama.sh"
+        run_script_path.write_text("#!/usr/bin/env bash\nollama create test -f Modelfile\n", encoding="utf-8")
+        return {
+            "status": "success",
+            "gguf_path": str(gguf_path),
+            "modelfile_path": str(modelfile_path),
+            "run_script_path": str(run_script_path),
+            "quantization": quantization,
+        }
+
     def test_export_one_click_execution(self):
         """Verify one-click export generates GGUF bundle, Modelfile, and registers in DB."""
+        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmpdir:
             model_dir = Path(tmpdir)
             (model_dir / "model.safetensors").touch()
             (model_dir / "config.json").write_text(json.dumps({"model_type": "qwen2"}), encoding="utf-8")
 
             export_name = "test-export-qwen"
-            res = export_service.export_one_click(
-                model_dir=str(model_dir),
-                model_name=export_name,
-                quantization="q4_k_m",
-            )
+            with patch("doctune.services.export_service.run_conversion", side_effect=self._fake_run_conversion):
+                res = export_service.export_one_click(
+                    model_dir=str(model_dir),
+                    model_name=export_name,
+                    quantization="q4_k_m",
+                )
 
             self.assertEqual(res["status"], "success")
             self.assertEqual(res["model_name"], export_name)
@@ -104,20 +126,22 @@ class TestExportGGUF(unittest.TestCase):
 
     def test_api_export_one_click_and_download(self):
         """Test API POST /api/v1/models/export-one-click and GET /api/v1/models/download-file."""
+        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmpdir:
             model_dir = Path(tmpdir)
             (model_dir / "model.safetensors").touch()
             (model_dir / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
 
             # 1. Trigger export via API
-            response = client.post(
-                "/api/v1/models/export-one-click",
-                data={
-                    "model_dir": str(model_dir),
-                    "model_name": "api-test-model",
-                    "quantization": "q5_k_m",
-                },
-            )
+            with patch("doctune.services.export_service.run_conversion", side_effect=self._fake_run_conversion):
+                response = client.post(
+                    "/api/v1/models/export-one-click",
+                    data={
+                        "model_dir": str(model_dir),
+                        "model_name": "api-test-model",
+                        "quantization": "q5_k_m",
+                    },
+                )
             self.assertEqual(response.status_code, 200)
             data = response.json()
             self.assertEqual(data["status"], "success")

@@ -71,9 +71,23 @@ async def _subscriber_loop(redis_url: str):
                         elif msg_type == "metric":
                             data = payload.get("data", {})
                             step = int(data.get("step", 0))
-                            loss = float(data.get("loss", 0.0))
+                            raw_loss = data.get("loss")
+                            loss = float(raw_loss) if raw_loss is not None else None
                             epoch = float(data.get("epoch", 0.0))
-                            await state.add_loss_point(step, loss, epoch)
+                            raw_eval = data.get("eval_loss")
+                            eval_loss = float(raw_eval) if raw_eval is not None else None
+                            raw_tps = data.get("tokens_per_sec")
+                            tps = float(raw_tps) if raw_tps is not None else None
+                            raw_vram = data.get("vram_gb")
+                            vram_gb = float(raw_vram) if raw_vram is not None else None
+                            await state.add_loss_point(
+                                step=step,
+                                loss=loss,
+                                epoch=epoch,
+                                eval_loss=eval_loss,
+                                tokens_per_sec=tps,
+                                vram_gb=vram_gb,
+                            )
 
                         elif msg_type == "status":
                             st = payload.get("status")

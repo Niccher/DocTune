@@ -492,23 +492,38 @@ Click "Compare Models" to see how the fine-tuned adapter answers using your docu
         document.getElementById('btnThumbsUp').disabled = false;
         document.getElementById('btnThumbsDown').disabled = false;
 
-        // Render Citations if returned
+        // Surface explicit backend / inference / embedding warnings
+        if (data.warning && window.showSystemWarning) {
+          window.showSystemWarning('Inference / RAG Warning', data.warning);
+        } else if (
+          (typeof data.base_response === 'string' && data.base_response.includes('[Inference')) ||
+          (typeof data.tuned_response === 'string' && data.tuned_response.includes('[Inference'))
+        ) {
+          if (window.showSystemWarning) {
+            window.showSystemWarning('Inference Backend Warning', 'One or more inference backends reported an error. Check llama-server / Ollama status.');
+          }
+        }
+
+        // Render Citations if returned (escaped against XSS)
         if (data.citations && data.citations.length > 0 && citationsBox && citationsList) {
           citationCount.innerText = data.citations.length;
           citationsList.innerHTML = data.citations.map(c => `
-            <span class="badge bg-body border text-dark p-1 small" title="${c.snippet}">
-              <i class="bi bi-file-earmark-text text-primary me-1"></i>${c.document_name} [Sec ${c.chunk_index}]
-              <span class="badge bg-success-subtle text-success ms-1">${c.similarity_pct}%</span>
+            <span class="badge bg-body border text-dark p-1 small" title="${escapeHtml(c.snippet)}">
+              <i class="bi bi-file-earmark-text text-primary me-1"></i>${escapeHtml(c.document_name)} [Sec ${escapeHtml(c.chunk_index)}]
+              <span class="badge bg-success-subtle text-success ms-1">${escapeHtml(c.similarity_pct)}%</span>
             </span>
           `).join('');
           citationsBox.classList.remove('d-none');
         }
       } else {
-        showToast('Error querying playground', 'error');
+        const errMsg = data.detail || data.message || 'Error querying playground';
+        if (window.showSystemWarning) window.showSystemWarning('Playground Backend Error', errMsg);
+        showToast(errMsg, 'error');
         baseBox.innerText = 'Request failed.';
         tunedBox.innerText = 'Request failed.';
       }
     } catch (err) {
+      if (window.showSystemWarning) window.showSystemWarning('Playground Connection Error', err.message || String(err));
       showToast('Playground error: ' + err, 'error');
       baseBox.innerText = 'Failed to connect to playground service.';
       tunedBox.innerText = 'Failed to connect to playground service.';
@@ -579,13 +594,13 @@ Click "Compare Models" to see how the fine-tuned adapter answers using your docu
       if (res.ok) {
         alertBox.className = 'mt-2 alert alert-success py-1 small mb-0';
         alertBox.classList.remove('d-none');
-        alertBox.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> ${data.message} (${data.exported_count} pairs)`;
+        alertBox.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> ${escapeHtml(data.message)} (${escapeHtml(data.exported_count)} pairs)`;
         showToast(data.message, 'success');
         fetchDPOStats();
       } else {
         alertBox.className = 'mt-2 alert alert-warning py-1 small mb-0';
         alertBox.classList.remove('d-none');
-        alertBox.innerHTML = `<i class="bi bi-exclamation-triangle-fill me-1"></i> ${data.message || 'Export failed'}`;
+        alertBox.innerHTML = `<i class="bi bi-exclamation-triangle-fill me-1"></i> ${escapeHtml(data.message || 'Export failed')}`;
       }
     } catch (err) {
       showToast('Export error: ' + err.message, 'error');

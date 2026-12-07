@@ -16,7 +16,7 @@ services:
               capabilities: [gpu]
 
   llama_server:
-    image: ghcr.io/ggerganov/llama.cpp:server-cuda
+    image: ghcr.io/ggerganov/llama.cpp:server-cuda-b4600
     deploy:
       resources:
         reservations:

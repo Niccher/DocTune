@@ -6,7 +6,8 @@ directories (defaulting to ``<PROJECT_ROOT>/var`` or ``DOCTUNE_DATA_DIR``).
 """
 
 import os
-from pathlib import Path
+import re
+from pathlib import Path, PurePosixPath
 
 
 def _detect_project_root() -> Path:
@@ -68,3 +69,46 @@ def ensure_runtime_dirs() -> None:
         SCRATCH_DIR,
     ):
         directory.mkdir(parents=True, exist_ok=True)
+
+
+def safe_resolve(base_dir: Path, *parts: str, pattern: str | None = None) -> Path:
+    """Safely resolve path segments beneath ``base_dir``.
+
+    Rejects:
+      - empty or non-string path segments and NUL bytes
+      - absolute paths (POSIX ``/``, Windows ``\\`` or drive-qualified ``C:...``)
+      - parent-directory traversal segments (``..``)
+      - segments failing optional ``pattern`` (full regex match)
+      - any resolved path (including via symlinks) escaping ``base_dir.resolve()``
+    """
+    base = Path(base_dir).resolve()
+    if not parts:
+        return base
+
+    compiled = re.compile(pattern) if pattern is not None else None
+    clean_parts: list[str] = []
+
+    for part in parts:
+        if not isinstance(part, str) or not part:
+            raise ValueError("Path segment must be a non-empty string.")
+        if "\x00" in part:
+            raise ValueError("Path segment contains NUL byte.")
+        if part.startswith(("/", "\\")) or (len(part) >= 2 and part[1] == ":"):
+            raise ValueError(f"Absolute path segment is not allowed: {part!r}")
+        if Path(part).is_absolute():
+            raise ValueError(f"Absolute path segment is not allowed: {part!r}")
+
+        normalized = part.replace("\\", "/")
+        posix_parts = PurePosixPath(normalized).parts
+        if any(seg == ".." for seg in posix_parts):
+            raise ValueError(f"Path traversal segment is not allowed: {part!r}")
+
+        if compiled is not None and compiled.fullmatch(part) is None:
+            raise ValueError(f"Path segment {part!r} does not match required pattern.")
+
+        clean_parts.append(normalized)
+
+    resolved = base.joinpath(*clean_parts).resolve()
+    if not resolved.is_relative_to(base):
+        raise ValueError(f"Resolved path escapes base directory {base}: {resolved}")
+    return resolved

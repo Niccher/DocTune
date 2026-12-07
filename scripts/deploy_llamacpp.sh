@@ -10,7 +10,7 @@
 #
 # Default Flags:
 #   --port 8080              (Server port, matching DocTune llamacpp preset)
-#   --host 0.0.0.0           (Listen on all network interfaces)
+#   --host 127.0.0.1         (Listen on loopback interface by default)
 #   --ctx 4096               (Context window size)
 #   --gpu-layers auto        (Auto-detect: 99 if NVIDIA GPU detected, else 0)
 # ==============================================================================
@@ -32,7 +32,7 @@ if [ "$ACTION" = "--help" ] || [ "$ACTION" = "-h" ]; then
     echo ""
     echo "Options:"
     echo "  --port <port>         Port to bind llama-server (default: 8080)"
-    echo "  --host <host>         Host interface (default: 0.0.0.0)"
+    echo "  --host <host>         Host interface (default: 127.0.0.1)"
     echo "  --ctx <size>          KV cache context length (default: 4096)"
     echo "  --model-url <url>     Hugging Face or direct URL to GGUF model"
     echo "  --model-path <path>   Path to existing local .gguf model file"
@@ -65,7 +65,7 @@ LOG_FILE="$LLAMA_DIR/llama-server.log"
 PID_FILE="$LLAMA_DIR/llama-server.pid"
 
 DEFAULT_PORT=8080
-DEFAULT_HOST="0.0.0.0"
+DEFAULT_HOST="127.0.0.1"
 DEFAULT_CTX=4096
 # Verified single-file Qwen2.5-1.5B (~1.1 GB): fast on CPU, fits small RAM/disk headroom
 DEFAULT_MODEL_NAME="qwen2.5-1.5b-instruct-q4_k_m.gguf"
@@ -151,15 +151,17 @@ detect_hardware() {
         fi
 
         if [ "$HAS_LIBGOMP" = false ]; then
-            info "Required OpenMP library (libgomp.so.1) not found. Installing libgomp1..."
+            warn "Required OpenMP library (libgomp.so.1) was not found on this host."
             if command -v apt-get &>/dev/null; then
-                sudo apt-get update -qq && sudo apt-get install -y -qq libgomp1 || true
+                warn "Install manually with: sudo apt-get update && sudo apt-get install -y libgomp1"
             elif command -v dnf &>/dev/null; then
-                sudo dnf install -y libgomp || true
+                warn "Install manually with: sudo dnf install -y libgomp"
             elif command -v yum &>/dev/null; then
-                sudo yum install -y libgomp || true
+                warn "Install manually with: sudo yum install -y libgomp"
             elif command -v pacman &>/dev/null; then
-                sudo pacman -Sy --noconfirm gcc-libs || true
+                warn "Install manually with: sudo pacman -S gcc-libs"
+            else
+                warn "Please install the OpenMP runtime library (libgomp) via your OS package manager."
             fi
         fi
     fi
@@ -218,8 +220,13 @@ ensure_llama_server() {
         ASSET_NAME="llama-${TAG}-bin-macos-arm64.zip"
     fi
 
+    if [ -z "$ASSET_NAME" ]; then
+        err "Unsupported platform (OS=${OS}, ARCH=${ARCH}): no pre-built llama.cpp release archive is available. Please install llama-server manually or use Docker (--profile inference)."
+    fi
+
     DOWNLOAD_URL="https://github.com/ggerganov/llama.cpp/releases/download/${TAG}/${ASSET_NAME}"
-    TMP_ZIP="/tmp/llama-release-$$.zip"
+    TMP_DIR="$(mktemp -d)"
+    TMP_ZIP="$TMP_DIR/llama-release.zip"
 
     info "Downloading pre-built release package: $ASSET_NAME..."
     if curl -sSL -f -L "$DOWNLOAD_URL" -o "$TMP_ZIP"; then
@@ -232,10 +239,10 @@ ensure_llama_server() {
         elif command -v 7z &>/dev/null; then
             7z x -y "$TMP_ZIP" -o"$BIN_DIR" >/dev/null
         else
-            warn "'unzip' command missing. Attempting to install unzip package..."
-            (sudo apt-get update -y && sudo apt-get install -y unzip && unzip -q -o "$TMP_ZIP" -d "$BIN_DIR") || true
+            rm -rf "$TMP_DIR"
+            err "No archive extractor (unzip, python3, or 7z) found. Install unzip manually (e.g. 'sudo apt-get install -y unzip') and retry."
         fi
-        rm -f "$TMP_ZIP"
+        rm -rf "$TMP_DIR"
 
         # Flatten nested directory structure (llama.cpp packages binaries inside build/bin)
         if [ -d "$BIN_DIR/build/bin" ]; then
@@ -248,6 +255,7 @@ ensure_llama_server() {
         chmod +x "$BIN_DIR"/* 2>/dev/null || true
         log "Successfully installed llama-server to $BIN_DIR"
     else
+        rm -rf "$TMP_DIR"
         warn "Direct binary release download failed. Attempting Docker fallback..."
         if command -v docker &>/dev/null; then
             log "Docker is installed. You can run llama.cpp via Docker container."

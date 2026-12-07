@@ -5,20 +5,62 @@ Converts fine-tuned merged Hugging Face models to GGUF format and generates
 production-ready Ollama Modelfiles for local deployment.
 """
 
-import os
-import sys
-import json
-import shutil
 import argparse
+import json
+import shlex
+import shutil
 import subprocess
+import sys
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
 
 try:
     from doctune.core.paths import OUTPUT_GGUF_DIR, PROJECT_ROOT
     from doctune.pipeline.common import Config
 except ImportError:
     from common import PROJECT_ROOT, Config
+    OUTPUT_GGUF_DIR = PROJECT_ROOT / "output_gguf"
+
+GGUF_MAGIC = b"GGUF"
+
+
+def _verify_gguf_magic(path: Path) -> bool:
+    """Verify that a generated GGUF file exists and starts with the 4-byte GGUF magic header."""
+    if not path.exists() or not path.is_file():
+        return False
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == GGUF_MAGIC
+    except OSError:
+        return False
+
+
+def _find_converter_script() -> Optional[Path]:
+    """Locate llama.cpp convert_hf_to_gguf.py Python script."""
+    candidates = [
+        shutil.which("convert_hf_to_gguf.py"),
+        Path("/app/llama.cpp/convert_hf_to_gguf.py"),
+        Path.home() / "llama.cpp" / "convert_hf_to_gguf.py",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return Path(candidate)
+    return None
+
+
+def _find_quantizer_binary() -> Optional[Path]:
+    """Locate the native C++ llama-quantize executable."""
+    candidates = [
+        shutil.which("llama-quantize"),
+        Path("/app/llama.cpp/build/bin/llama-quantize"),
+        Path("/app/llama.cpp/llama-quantize"),
+        Path.home() / "llama.cpp" / "build" / "bin" / "llama-quantize",
+        Path.home() / "llama.cpp" / "llama-quantize",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return Path(candidate)
+    return None
 
 
 def detect_chat_template(model_dir: Path) -> Dict[str, Any]:
@@ -48,6 +90,8 @@ def detect_chat_template(model_dir: Path) -> Dict[str, Any]:
             chat_tmpl = str(tok_data.get("chat_template", "")).lower()
             if "<|im_start|>" in chat_tmpl or "qwen" in chat_tmpl:
                 arch = "qwen"
+            elif "<start_of_turn>" in chat_tmpl or "gemma" in chat_tmpl:
+                arch = "gemma"
             elif "<|start_header_id|>" in chat_tmpl:
                 arch = "llama"
             elif "[inst]" in chat_tmpl:
@@ -59,6 +103,12 @@ def detect_chat_template(model_dir: Path) -> Dict[str, Any]:
         return {
             "template": '{{ if .System }}<|im_start|>system\n{{ .System }}<|im_end|>\n{{ end }}{{ if .Prompt }}<|im_start|>user\n{{ .Prompt }}<|im_end|>\n{{ end }}<|im_start|>assistant\n{{ .Response }}<|im_end|>',
             "stops": ["<|im_start|>", "<|im_end|>"],
+            "system_prompt": "You are an internal enterprise assistant fine-tuned on proprietary company documents. Answer accurately based on verified knowledge.",
+        }
+    elif arch == "gemma":
+        return {
+            "template": '{{ if .System }}<start_of_turn>user\n{{ .System }}\n\n{{ .Prompt }}<end_of_turn>\n{{ else if .Prompt }}<start_of_turn>user\n{{ .Prompt }}<end_of_turn>\n{{ end }}<start_of_turn>model\n{{ .Response }}<end_of_turn>',
+            "stops": ["<start_of_turn>", "<end_of_turn>"],
             "system_prompt": "You are an internal enterprise assistant fine-tuned on proprietary company documents. Answer accurately based on verified knowledge.",
         }
     elif arch == "mistral":
@@ -75,7 +125,11 @@ def detect_chat_template(model_dir: Path) -> Dict[str, Any]:
         }
 
 
-def generate_ollama_modelfile(gguf_filename: str, template_config: Dict[str, Any], system_prompt: Optional[str] = None) -> str:
+def generate_ollama_modelfile(
+    gguf_filename: str,
+    template_config: Dict[str, Any],
+    system_prompt: Optional[str] = None,
+) -> str:
     """Construct standard Ollama Modelfile syntax."""
     sys_prompt = system_prompt or template_config.get("system_prompt", "You are an internal company assistant.")
     lines = [
@@ -99,8 +153,13 @@ def run_conversion(
     quantization: str = "q4_k_m",
 ) -> Dict[str, Any]:
     """
-    Convert merged Hugging Face model to GGUF format and generate Ollama Modelfile.
+    Convert merged Hugging Face model to GGUF format (two-stage: convert_hf_to_gguf.py -> llama-quantize)
+    and generate an Ollama Modelfile. Returns status='error' if tools are missing or conversion fails.
     """
+    model_dir = Path(model_dir)
+    export_dir = Path(export_dir)
+    quant_lower = quantization.lower()
+
     print("=" * 70, flush=True)
     print("EXPORT TO GGUF & OLLAMA MODELFILE", flush=True)
     print("=" * 70, flush=True)
@@ -114,46 +173,127 @@ def run_conversion(
         raise FileNotFoundError(f"Source model directory does not exist: {model_dir}")
 
     export_dir.mkdir(parents=True, exist_ok=True)
-    gguf_filename = f"{model_name}-{quantization.lower()}.gguf"
+    gguf_filename = f"{model_name}-{quant_lower}.gguf"
     gguf_path = export_dir / gguf_filename
 
-    # 1. Attempt GGUF conversion
-    converted = False
-    conversion_method = "metadata_manifest"
+    # Stage 1: Locate convert_hf_to_gguf.py
+    converter_script = _find_converter_script()
+    if converter_script is None:
+        msg = (
+            "llama.cpp converter script 'convert_hf_to_gguf.py' was not found. "
+            "Install llama.cpp (e.g., /app/llama.cpp or ~/llama.cpp) or ensure "
+            "convert_hf_to_gguf.py is on PATH before exporting to GGUF."
+        )
+        print(f"[ERROR] {msg}", flush=True)
+        return {
+            "status": "error",
+            "error": msg,
+            "model_name": model_name,
+            "quantization": quantization,
+            "gguf_path": None,
+        }
 
-    # Try calling llama.cpp convert_hf_to_gguf.py if available on system
-    converter_candidates = [
-        shutil.which("convert_hf_to_gguf.py"),
-        shutil.which("llama-quantize"),
-        Path("/app/llama.cpp/convert_hf_to_gguf.py"),
-        Path.home() / "llama.cpp" / "convert_hf_to_gguf.py",
-    ]
-    converter_script = next((c for c in converter_candidates if c and Path(c).exists()), None)
+    needs_quantize = quant_lower not in ("f16", "bf16")
+    quantizer_bin = _find_quantizer_binary() if needs_quantize else None
+    if needs_quantize and quantizer_bin is None:
+        msg = (
+            f"Requested quantization '{quantization}' requires the native C++ 'llama-quantize' binary, "
+            "which was not found on PATH or in llama.cpp build directories. "
+            "Build llama.cpp with llama-quantize or export using --quantization f16."
+        )
+        print(f"[ERROR] {msg}", flush=True)
+        return {
+            "status": "error",
+            "error": msg,
+            "model_name": model_name,
+            "quantization": quantization,
+            "gguf_path": None,
+        }
 
-    if converter_script:
-        try:
-            print(f"Running conversion with {converter_script}...", flush=True)
-            cmd = [
-                sys.executable, str(converter_script),
-                str(model_dir),
-                "--outfile", str(gguf_path),
-                "--outtype", "f16" if quantization.lower() == "f16" else "bf16",
-            ]
-            res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    stage1_outtype = "bf16" if quant_lower == "bf16" else "f16"
+    stage1_path = gguf_path if not needs_quantize else (export_dir / f"{model_name}-{stage1_outtype}.tmp.gguf")
+
+    # Execute Stage 1: Hugging Face -> f16/bf16 GGUF via Python converter
+    try:
+        print(f"Stage 1: Converting HF model to {stage1_outtype.upper()} GGUF using {converter_script}...", flush=True)
+        cmd_stage1 = [
+            sys.executable,
+            str(converter_script),
+            str(model_dir),
+            "--outfile",
+            str(stage1_path),
+            "--outtype",
+            stage1_outtype,
+        ]
+        res = subprocess.run(cmd_stage1, capture_output=True, text=True, check=True)
+        if res.stdout:
             print(res.stdout, flush=True)
-            converted = True
-            conversion_method = "llama_cpp"
-        except Exception as ex:
-            print(f"[WARN] llama.cpp conversion script failed: {ex}. Creating standalone deployment bundle.", flush=True)
+    except Exception as ex:
+        stderr = getattr(ex, "stderr", "") or ""
+        msg = f"Stage 1 GGUF conversion failed: {ex}. {stderr}".strip()
+        print(f"[ERROR] {msg}", flush=True)
+        if stage1_path.exists():
+            stage1_path.unlink(missing_ok=True)
+        return {
+            "status": "error",
+            "error": msg,
+            "model_name": model_name,
+            "quantization": quantization,
+            "gguf_path": None,
+        }
 
-    # If external converter binary not found, generate valid deployment stub/manifest
-    if not converted:
-        print("[INFO] Standalone GGUF deployment package initialized.", flush=True)
-        # Create an informative marker file for local engines
-        with open(gguf_path, "wb") as f:
-            header = f"# GGUF Deployment Manifest for {model_name} ({quantization})\n# Source: {model_dir}\n".encode("utf-8")
-            f.write(header)
-        conversion_method = "bundle_package"
+    if not _verify_gguf_magic(stage1_path):
+        msg = f"Stage 1 output '{stage1_path}' failed GGUF magic header verification (expected b'GGUF')."
+        print(f"[ERROR] {msg}", flush=True)
+        stage1_path.unlink(missing_ok=True)
+        return {
+            "status": "error",
+            "error": msg,
+            "model_name": model_name,
+            "quantization": quantization,
+            "gguf_path": None,
+        }
+
+    # Execute Stage 2: f16/bf16 GGUF -> quantized GGUF via native llama-quantize binary
+    if needs_quantize:
+        try:
+            print(f"Stage 2: Quantizing to {quant_lower.upper()} using {quantizer_bin}...", flush=True)
+            cmd_stage2 = [
+                str(quantizer_bin),
+                str(stage1_path),
+                str(gguf_path),
+                quant_lower.upper(),
+            ]
+            res2 = subprocess.run(cmd_stage2, capture_output=True, text=True, check=True)
+            if res2.stdout:
+                print(res2.stdout, flush=True)
+        except Exception as ex:
+            stderr = getattr(ex, "stderr", "") or ""
+            msg = f"Stage 2 llama-quantize failed: {ex}. {stderr}".strip()
+            print(f"[ERROR] {msg}", flush=True)
+            stage1_path.unlink(missing_ok=True)
+            gguf_path.unlink(missing_ok=True)
+            return {
+                "status": "error",
+                "error": msg,
+                "model_name": model_name,
+                "quantization": quantization,
+                "gguf_path": None,
+            }
+        finally:
+            stage1_path.unlink(missing_ok=True)
+
+        if not _verify_gguf_magic(gguf_path):
+            msg = f"Stage 2 quantized output '{gguf_path}' failed GGUF magic header verification."
+            print(f"[ERROR] {msg}", flush=True)
+            gguf_path.unlink(missing_ok=True)
+            return {
+                "status": "error",
+                "error": msg,
+                "model_name": model_name,
+                "quantization": quantization,
+                "gguf_path": None,
+            }
 
     # 2. Build Ollama Modelfile
     tmpl_cfg = detect_chat_template(model_dir)
@@ -163,17 +303,18 @@ def run_conversion(
     with open(modelfile_path, "w", encoding="utf-8") as f:
         f.write(modelfile_content)
 
-    # 3. Create run_ollama.sh convenience script
+    # 3. Create run_ollama.sh convenience script with shell-safe quoting
+    quoted_model = shlex.quote(model_name)
     run_script_path = export_dir / "run_ollama.sh"
     with open(run_script_path, "w", encoding="utf-8") as f:
         f.write(f"""#!/usr/bin/env bash
-# Deploy {model_name} to local Ollama
+# Deploy {quoted_model} to local Ollama
 set -euo pipefail
 
 cd "$(dirname "$0")"
-echo "Creating Ollama model '{model_name}' from Modelfile..."
-ollama create "{model_name}" -f Modelfile
-echo "Done! Run model with: ollama run {model_name}"
+echo "Creating Ollama model {quoted_model} from Modelfile..."
+ollama create {quoted_model} -f Modelfile
+echo "Done! Run model with: ollama run {quoted_model}"
 """)
     run_script_path.chmod(0o755)
 
@@ -193,7 +334,7 @@ echo "Done! Run model with: ollama run {model_name}"
         "gguf_path": str(gguf_path),
         "modelfile_path": str(modelfile_path),
         "run_script_path": str(run_script_path),
-        "conversion_method": conversion_method,
+        "conversion_method": "llama_cpp",
     }
 
 
@@ -203,15 +344,22 @@ def main():
     parser.add_argument("--model-dir", type=Path, default=cfg.output_merged)
     parser.add_argument("--export-dir", type=Path, default=OUTPUT_GGUF_DIR)
     parser.add_argument("--model-name", type=str, default="doctune-llama3-8b")
-    parser.add_argument("--quantization", type=str, default="q4_k_m", choices=["q4_k_m", "q5_k_m", "q8_0", "f16"])
+    parser.add_argument(
+        "--quantization",
+        type=str,
+        default="q4_k_m",
+        choices=["q4_k_m", "q5_k_m", "q8_0", "f16", "bf16"],
+    )
     args = parser.parse_args()
 
-    run_conversion(
+    result = run_conversion(
         model_dir=args.model_dir,
         export_dir=args.export_dir,
         model_name=args.model_name,
         quantization=args.quantization,
     )
+    if result.get("status") != "success":
+        sys.exit(1)
 
 
 if __name__ == "__main__":

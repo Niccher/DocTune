@@ -14,15 +14,15 @@
 
 
   <!-- Google Font: Source Sans 3 -->
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Sans+3:ital,wght@0,300;0,400;0,600;0,700;1,400&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Sans+3:ital,wght@0,300;0,400;0,600;0,700;1,400&display=swap" crossorigin="anonymous" referrerpolicy="no-referrer">
   <!-- Bootstrap Icons -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" crossorigin="anonymous" referrerpolicy="no-referrer" data-local-fallback="/static/vendor/bootstrap-icons.min.css">
   <!-- AdminLTE v4 CSS (Bootstrap 5) -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/admin-lte@4.0.0-beta3/dist/css/adminlte.min.css">
-  <!-- SweetAlert2 -->
-  <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
-  <!-- ApexCharts -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/apexcharts/dist/apexcharts.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/admin-lte@4.0.0-beta3/dist/css/adminlte.min.css" crossorigin="anonymous" referrerpolicy="no-referrer" data-local-fallback="/static/vendor/adminlte.min.css">
+  <!-- SweetAlert2 (pinned version with local fallback readiness) -->
+  <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11.14.5/dist/sweetalert2.all.min.js" crossorigin="anonymous" referrerpolicy="no-referrer" data-local-fallback="/static/vendor/sweetalert2.all.min.js" onerror="window.__loadLocalAssetFallback && window.__loadLocalAssetFallback(this)"></script>
+  <!-- ApexCharts (pinned version with local fallback readiness) -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/apexcharts@3.54.0/dist/apexcharts.css" crossorigin="anonymous" referrerpolicy="no-referrer" data-local-fallback="/static/vendor/apexcharts.css">
   <!-- Custom Overrides -->
   <link rel="stylesheet" href="/static/css/custom.css">
 
@@ -167,7 +167,7 @@
                 <p class="text-muted small mb-2">Tag audit logs with your team handle or username.</p>
                 <div class="input-group input-group-sm mb-2">
                   <span class="input-group-text"><i class="bi bi-person"></i></span>
-                  <input type="text" id="operatorNameInput" class="form-control" placeholder="e.g. Niccher, Alice" />
+                  <input type="text" id="operatorNameInput" class="form-control" placeholder="e.g. Alice, Ops-Team" />
                 </div>
                 <button type="button" class="btn btn-sm btn-primary w-100" id="saveOperatorBtn">Save Tag</button>
                 {% if is_auth_enabled() %}
@@ -305,6 +305,12 @@
 
       <div class="app-content">
         <div class="container-fluid">
+          <div id="globalSystemWarningBanner" class="alert alert-warning alert-dismissible fade show d-none mb-3" role="alert">
+            <i class="bi bi-exclamation-triangle-fill me-2"></i>
+            <strong id="globalSystemWarningTitle">System Warning:</strong>
+            <span id="globalSystemWarningMessage"></span>
+            <button type="button" class="btn-close" aria-label="Close" onclick="this.parentElement.classList.add('d-none')"></button>
+          </div>
           {% block content %}{% endblock %}
         </div>
       </div>
@@ -344,10 +350,53 @@
     </div>
   </div>
 
-  <!-- Scripts -->
-  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/admin-lte@4.0.0-beta3/dist/js/adminlte.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/apexcharts"></script>
+  <!-- Scripts (pinned versions with crossorigin, referrer-policy, and local fallback readiness) -->
+  <script>
+    window.__loadLocalAssetFallback = function(el) {
+      if (!el || el.dataset.fallbackAttempted) return;
+      el.dataset.fallbackAttempted = '1';
+      const fallbackUrl = el.getAttribute('data-local-fallback');
+      if (!fallbackUrl) return;
+      if (el.tagName === 'SCRIPT') {
+        const s = document.createElement('script');
+        s.src = fallbackUrl;
+        document.head.appendChild(s);
+      } else if (el.tagName === 'LINK') {
+        const l = document.createElement('link');
+        l.rel = 'stylesheet';
+        l.href = fallbackUrl;
+        document.head.appendChild(l);
+      }
+    };
+
+    // Shared HTML escaping helper for safe dynamic rendering into innerHTML
+    function escapeHtml(value) {
+      if (value === null || value === undefined) return '';
+      return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+        .replace(/`/g, '&#96;');
+    }
+    window.escapeHtml = escapeHtml;
+
+    // Shared explicit warning banner for backend / converter / embedding errors
+    function showSystemWarning(title, message) {
+      const banner = document.getElementById('globalSystemWarningBanner');
+      const titleEl = document.getElementById('globalSystemWarningTitle');
+      const msgEl = document.getElementById('globalSystemWarningMessage');
+      if (!banner || !msgEl) return;
+      if (titleEl) titleEl.textContent = (title || 'System Warning') + ':';
+      msgEl.textContent = message || 'An unexpected backend issue occurred.';
+      banner.classList.remove('d-none');
+    }
+    window.showSystemWarning = showSystemWarning;
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" crossorigin="anonymous" referrerpolicy="no-referrer" data-local-fallback="/static/vendor/bootstrap.bundle.min.js" onerror="window.__loadLocalAssetFallback(this)"></script>
+  <script src="https://cdn.jsdelivr.net/npm/admin-lte@4.0.0-beta3/dist/js/adminlte.min.js" crossorigin="anonymous" referrerpolicy="no-referrer" data-local-fallback="/static/vendor/adminlte.min.js" onerror="window.__loadLocalAssetFallback(this)"></script>
+  <script src="https://cdn.jsdelivr.net/npm/apexcharts@3.54.0/dist/apexcharts.min.js" crossorigin="anonymous" referrerpolicy="no-referrer" data-local-fallback="/static/vendor/apexcharts.min.js" onerror="window.__loadLocalAssetFallback(this)"></script>
 
   <script>
     // Theme Switcher (Dark / Light)
@@ -369,7 +418,7 @@
     });
 
     // ── Operator Identity & Audit Auto-Tagging ────────────────────────────
-    const savedOperator = localStorage.getItem('doctune_operator') || 'Niccher';
+    const savedOperator = localStorage.getItem('doctune_operator') || 'Operator';
     const opText = document.getElementById('navOperatorText');
     const opInput = document.getElementById('operatorNameInput');
     if (opText) opText.innerText = savedOperator;
@@ -378,7 +427,7 @@
     document.getElementById('saveOperatorBtn')?.addEventListener('click', () => {
       const val = (opInput?.value || '').trim() || 'System/Anonymous';
       localStorage.setItem('doctune_operator', val);
-      document.cookie = `doctune_operator=${encodeURIComponent(val)}; path=/; max-age=31536000`;
+      document.cookie = `doctune_operator=${encodeURIComponent(val)}; path=/; max-age=31536000; samesite=lax`;
       if (opText) opText.innerText = val;
       showToast(`Operator identity updated: ${val}`, 'success');
       const dropdownEl = document.getElementById('navOperatorText')?.closest('.dropdown');
@@ -408,7 +457,7 @@
     const originalFetch = window.fetch;
     window.fetch = function(url, options = {}) {
       options.headers = options.headers || {};
-      const currentOp = localStorage.getItem('doctune_operator') || 'Niccher';
+      const currentOp = localStorage.getItem('doctune_operator') || 'Operator';
       const csrfToken = getCookie('doctune_csrf');
 
       if (options.headers instanceof Headers) {

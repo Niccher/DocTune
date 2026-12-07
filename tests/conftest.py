@@ -5,8 +5,11 @@ Shared pytest configuration and fixtures for DocTune Studio.
 Ensures ``src/`` is importable and provides isolated runtime directory fixtures.
 """
 
+import atexit
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 import pytest
 
@@ -17,6 +20,19 @@ if str(SRC_DIR) not in sys.path:
 
 os.environ.setdefault("DOCTUNE_ENV", "testing")
 os.environ.setdefault("SECRET_KEY", "test_secret_key_for_pytest_suite_32bytes!")
+
+# Isolate runtime state (SQLite DB, settings.json, datasets, artifacts, outputs)
+# into a temporary directory before any doctune.* module imports doctune.core.paths.
+if "DOCTUNE_DATA_DIR" not in os.environ:
+    _SESSION_TEMP_DIR = Path(tempfile.mkdtemp(prefix="doctune_pytest_"))
+    os.environ["DOCTUNE_DATA_DIR"] = str(_SESSION_TEMP_DIR)
+    os.environ.setdefault("DOCTUNE_CONFIG_DIR", str(_SESSION_TEMP_DIR / "config"))
+    os.environ.setdefault("ARTIFACTS_ROOT", str(_SESSION_TEMP_DIR))
+    os.environ.setdefault(
+        "DATABASE_URL",
+        f"sqlite:///{(_SESSION_TEMP_DIR / 'db' / 'studio.db').as_posix()}",
+    )
+    atexit.register(shutil.rmtree, _SESSION_TEMP_DIR, True)
 
 
 @pytest.fixture

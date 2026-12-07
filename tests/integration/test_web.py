@@ -13,7 +13,7 @@ from pathlib import Path
 os.environ["AUTH_ENABLED"] = "false"
 
 # Add project root to path
-PROJECT_ROOT = Path(__file__).parent.parent.resolve()
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -369,11 +369,19 @@ def test_teacher_pull_endpoints():
 
 def test_teacher_connection_diagnostics():
     """Verify connection errors return helpful runner start commands."""
-    res = client.post("/api/v1/teacher/test", json={
-        "provider": "ollama",
-        "base_url": "http://127.0.0.1:54321/v1",
-        "model": "any-model"
-    })
+    from unittest.mock import patch
+    import httpx
+
+    async def _fail_connect(*args, **kwargs):
+        raise httpx.ConnectError("Connection refused")
+
+    with patch.object(httpx.AsyncClient, "post", side_effect=_fail_connect), \
+         patch.object(httpx.AsyncClient, "get", side_effect=_fail_connect):
+        res = client.post("/api/v1/teacher/test", json={
+            "provider": "ollama",
+            "base_url": "http://127.0.0.1:54321/v1",
+            "model": "any-model"
+        })
     assert res.status_code == 200
     data = res.json()
     assert data["valid"] is False
@@ -992,21 +1000,26 @@ def test_model_indexes_and_timezone_awareness():
 def test_alembic_config_and_migrations_exist():
     """Verify Alembic configuration and versioned migration scripts."""
     alembic_ini = PROJECT_ROOT / "alembic.ini"
-    env_py = PROJECT_ROOT / "alembic" / "env.py"
-    v1 = PROJECT_ROOT / "alembic" / "versions" / "0001_baseline_schema.py"
-    v2 = PROJECT_ROOT / "alembic" / "versions" / "0002_add_indexes_and_timezone_support.py"
+    migrations_dir = PROJECT_ROOT / "src" / "doctune" / "db" / "migrations"
+    env_py = migrations_dir / "env.py"
+    v1 = migrations_dir / "versions" / "0001_baseline_schema.py"
+    v2 = migrations_dir / "versions" / "0002_add_indexes_and_timezone_support.py"
+    v11 = migrations_dir / "versions" / "0011_audit_fixes_bigint_and_indexes.py"
 
     assert alembic_ini.exists()
     assert env_py.exists()
     assert v1.exists()
     assert v2.exists()
+    assert v11.exists()
 
 
 def test_backup_script_exists_and_executable():
-    """Verify database backup script exists and has execution permissions."""
-    backup_sh = PROJECT_ROOT / "scripts" / "backup_db.sh"
-    assert backup_sh.exists()
-    assert os.access(backup_sh, os.X_OK)
+    """Verify deployment script and backup/restore runbook exist."""
+    deploy_sh = PROJECT_ROOT / "scripts" / "deploy.sh"
+    runbook = PROJECT_ROOT / "docs" / "runbooks" / "backup-and-restore.md"
+    assert deploy_sh.exists()
+    assert os.access(deploy_sh, os.X_OK)
+    assert runbook.exists()
 
 
 def test_resolve_session_semantics():
@@ -1257,8 +1270,16 @@ def test_openai_compatible_inference_api():
     assert len(data2["choices"][0]["message"]["content"]) > 0
 
     # 3. /v1/chat/completions streaming
+    from unittest.mock import patch
+    from doctune.services.inference_service import inference_service
+
+    async def _fake_stream(*args, **kwargs):
+        yield 'data: {"choices": [{"delta": {"content": "Failover ok"}}]}\n\n'
+        yield "data: [DONE]\n\n"
+
     payload["stream"] = True
-    res3 = client.post("/v1/chat/completions", json=payload)
+    with patch.object(inference_service, "stream_completion", side_effect=_fake_stream):
+        res3 = client.post("/v1/chat/completions", json=payload)
     assert res3.status_code == 200, res3.text
     assert "text/event-stream" in res3.headers["content-type"]
     assert "data: [DONE]" in res3.text
@@ -1488,7 +1509,7 @@ def test_huggingface_push_to_hub_api():
 
 def test_rag_benchmark_engine():
     """Verify 4-way empirical RAG baseline vs fine-tuning benchmark."""
-    res = client.get("/api/v1/experiments/rag-benchmark")
+    res = client.post("/api/v1/experiments/rag-benchmark")
     assert res.status_code == 200
     data = res.json()
     assert data["status"] == "success"

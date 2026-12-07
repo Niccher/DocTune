@@ -8,11 +8,14 @@ import os
 import sys
 import shutil
 import platform
+import threading
 import warnings
 from typing import Dict, Any, List
 from pathlib import Path
 
 from doctune.pipeline.common import PROJECT_ROOT
+
+_nvml_lock = threading.Lock()
 
 # GPU telemetry using nvidia-ml-py with fallback
 HAS_PYNVML = False
@@ -156,59 +159,67 @@ def get_gpu_info() -> Dict[str, Any]:
         }
 
     devices: List[Dict[str, Any]] = []
-    try:
-        pynvml.nvmlInit()
-        device_count = pynvml.nvmlDeviceGetCount()
+    with _nvml_lock:
+        initialized = False
+        try:
+            pynvml.nvmlInit()
+            initialized = True
+            device_count = pynvml.nvmlDeviceGetCount()
 
-        for i in range(device_count):
-            handle = pynvml.nvmlDeviceGetHandleByIndex(i)
-            name = pynvml.nvmlDeviceGetName(handle)
-            if isinstance(name, bytes):
-                name = name.decode("utf-8")
+            for i in range(device_count):
+                handle = pynvml.nvmlDeviceGetHandleByIndex(i)
+                name = pynvml.nvmlDeviceGetName(handle)
+                if isinstance(name, bytes):
+                    name = name.decode("utf-8")
 
-            mem_info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-            total_gb = round(mem_info.total / (1024 ** 3), 2)
-            used_gb = round(mem_info.used / (1024 ** 3), 2)
-            free_gb = round(mem_info.free / (1024 ** 3), 2)
-            mem_pct = round((mem_info.used / mem_info.total) * 100, 1) if mem_info.total > 0 else 0
+                mem_info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+                total_gb = round(mem_info.total / (1024 ** 3), 2)
+                used_gb = round(mem_info.used / (1024 ** 3), 2)
+                free_gb = round(mem_info.free / (1024 ** 3), 2)
+                mem_pct = round((mem_info.used / mem_info.total) * 100, 1) if mem_info.total > 0 else 0
 
-            try:
-                temp_c = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
-            except Exception:
-                temp_c = None
+                try:
+                    temp_c = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
+                except Exception:
+                    temp_c = None
 
-            try:
-                util = pynvml.nvmlDeviceGetUtilizationRates(handle)
-                gpu_util_pct = util.gpu
-            except Exception:
-                gpu_util_pct = None
+                try:
+                    util = pynvml.nvmlDeviceGetUtilizationRates(handle)
+                    gpu_util_pct = util.gpu
+                except Exception:
+                    gpu_util_pct = None
 
-            devices.append({
-                "index": i,
-                "name": name,
-                "total_gb": total_gb,
-                "used_gb": used_gb,
-                "free_gb": free_gb,
-                "memory_util_pct": mem_pct,
-                "gpu_util_pct": gpu_util_pct,
-                "temperature_c": temp_c,
-            })
+                devices.append({
+                    "index": i,
+                    "name": name,
+                    "total_gb": total_gb,
+                    "used_gb": used_gb,
+                    "free_gb": free_gb,
+                    "memory_util_pct": mem_pct,
+                    "gpu_util_pct": gpu_util_pct,
+                    "temperature_c": temp_c,
+                })
 
-        pynvml.nvmlShutdown()
-        return {
-            "has_gpu": len(devices) > 0,
-            "device_count": len(devices),
-            "devices": devices,
-            "primary": devices[0] if devices else None,
-        }
-    except Exception as e:
-        return {
-            "has_gpu": False,
-            "device_count": 0,
-            "devices": [],
-            "primary": None,
-            "message": f"GPU query error: {str(e)}",
-        }
+            return {
+                "has_gpu": len(devices) > 0,
+                "device_count": len(devices),
+                "devices": devices,
+                "primary": devices[0] if devices else None,
+            }
+        except Exception as e:
+            return {
+                "has_gpu": False,
+                "device_count": 0,
+                "devices": [],
+                "primary": None,
+                "message": f"GPU query error: {str(e)}",
+            }
+        finally:
+            if initialized:
+                try:
+                    pynvml.nvmlShutdown()
+                except Exception:
+                    pass
 
 
 def get_system_telemetry() -> Dict[str, Any]:

@@ -5,32 +5,33 @@ Direct Preference Optimization (DPO) and Odds Ratio Preference Optimization (ORP
 fine-tuning from Playground human evaluation ratings (thumbs-up / thumbs-down).
 """
 
-import time
-import json
 import argparse
+import json
+import time
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Any, Dict, Optional
 
 try:
     import torch
     from datasets import load_dataset
+    from peft import LoraConfig
     from transformers import AutoModelForCausalLM, TrainerCallback
-    from peft import LoraConfig, get_peft_model
-    from trl import DPOTrainer, DPOConfig
+    from trl import DPOConfig, DPOTrainer
 except ImportError:
     torch = None
     load_dataset = None
     AutoModelForCausalLM = None
     TrainerCallback = object
     LoraConfig = None
-    get_peft_model = None
     DPOTrainer = None
     DPOConfig = None
 
 try:
-    from doctune.pipeline.common import Config, get_tokenizer, print_trainable_parameters, PROJECT_ROOT
+    from doctune.pipeline.common import PROJECT_ROOT, Config, get_tokenizer
+    from doctune.pipeline.hardware import configure_training_hardware, get_hardware_profile
 except ImportError:
-    from common import Config, get_tokenizer, print_trainable_parameters, PROJECT_ROOT
+    from common import PROJECT_ROOT, Config, get_tokenizer
+    from hardware import configure_training_hardware, get_hardware_profile
 
 DEFAULT_PREF_DATASET = PROJECT_ROOT / "data" / "preference_pairs.jsonl"
 DEFAULT_DPO_OUTPUT = PROJECT_ROOT / "output_dpo"
@@ -38,6 +39,7 @@ DEFAULT_DPO_OUTPUT = PROJECT_ROOT / "output_dpo"
 
 class DPOMetricCallback(TrainerCallback):
     """Streams DPO loss, reward margins, and accuracy to the web dashboard."""
+
     def on_log(self, args, state, control, logs=None, **kwargs):
         if logs:
             payload = {
@@ -50,6 +52,18 @@ class DPOMetricCallback(TrainerCallback):
                 "rewards_accuracies": round(logs.get("rewards/accuracies", 0.0), 4) if "rewards/accuracies" in logs else None,
             }
             print(f"[METRIC_JSON] {json.dumps(payload)}", flush=True)
+
+
+def _normalize_target_modules(target_modules: Any) -> Any:
+    """Normalize ['all-linear'] / ('all-linear',) to 'all-linear' for PEFT."""
+    if not target_modules:
+        return "all-linear"
+    if isinstance(target_modules, (list, tuple)):
+        mods = list(target_modules)
+        if mods == ["all-linear"]:
+            return "all-linear"
+        return mods
+    return target_modules
 
 
 def train_dpo(
@@ -84,24 +98,39 @@ def train_dpo(
     if torch is None or DPOTrainer is None:
         raise ImportError("Core ML stack (torch, transformers, peft, trl) is not installed. Run: pip install -e '.[worker]'")
 
+    hw = get_hardware_profile()
+    hw_opts = configure_training_hardware(method="lora", hw=hw)
+    dtype_map = {
+        "bfloat16": torch.bfloat16,
+        "float16": torch.float16,
+        "float32": torch.float32,
+    }
+    torch_dtype = dtype_map.get(hw_opts["torch_dtype"], torch.float32)
+
     # 1. Tokenizer
     tokenizer = get_tokenizer(config.model_id)
 
     # 2. Base Model
-    print("\nLoading base model in bfloat16...", flush=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        config.model_id,
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-        trust_remote_code=True,
-    )
+    print(f"\nLoading base model in {hw_opts['torch_dtype']}...", flush=True)
+    model_kwargs: Dict[str, Any] = {
+        "torch_dtype": torch_dtype,
+        "trust_remote_code": True,
+    }
+    if hw.device == "cuda":
+        model_kwargs["device_map"] = "auto"
+    if hw_opts.get("attn_implementation") in ("flash_attention_2", "sdpa"):
+        model_kwargs["attn_implementation"] = hw_opts["attn_implementation"]
+
+    model = AutoModelForCausalLM.from_pretrained(config.model_id, **model_kwargs)
+    if hasattr(model, "config") and model.config is not None:
+        model.config.use_cache = False
 
     # 3. LoRA Configuration for DPO Policy Model
     peft_config = LoraConfig(
         r=config.lora_r,
         lora_alpha=config.lora_alpha,
         lora_dropout=config.lora_dropout,
-        target_modules=list(config.target_modules),
+        target_modules=_normalize_target_modules(config.target_modules),
         bias="none",
         task_type="CAUSAL_LM",
     )
@@ -121,7 +150,11 @@ def train_dpo(
         gradient_accumulation_steps=config.gradient_accumulation_steps,
         logging_steps=config.logging_steps,
         save_strategy="epoch",
-        bf16=True,
+        bf16=hw_opts["bf16"],
+        fp16=hw_opts["fp16"],
+        optim=hw_opts["optim"],
+        gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
         report_to="none",
         seed=config.seed,
         max_prompt_length=512,
@@ -165,6 +198,7 @@ def train_dpo(
 def main():
     parser = argparse.ArgumentParser(description="Direct Preference Optimization (DPO) Fine-Tuning")
     parser.add_argument("--config-json", type=str, default=None, help="Path to JSON configuration file")
+    parser.add_argument("--model-id", type=str, default=None, help="Override base Hugging Face model ID")
     parser.add_argument("--dataset-path", type=Path, default=DEFAULT_PREF_DATASET)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_DPO_OUTPUT)
     parser.add_argument("--beta", type=float, default=0.1)
@@ -176,6 +210,8 @@ def main():
     if args.config_json and Path(args.config_json).exists():
         with open(args.config_json, "r", encoding="utf-8") as f:
             cfg = Config.from_dict(json.load(f))
+    if args.model_id:
+        cfg.model_id = args.model_id
 
     train_dpo(
         cfg=cfg,

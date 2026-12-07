@@ -11,13 +11,42 @@ import re
 import json
 import signal
 import asyncio
+import logging
 from typing import List, Optional, Dict, Any
 from pathlib import Path
 
-from doctune.core.paths import RUNS_DIR
+from doctune.core.paths import PROJECT_ROOT, RUNS_DIR
 from doctune.web.state import state, JobType, JobStatus
 from doctune.services.config_service import config_service
 from doctune.services.system_service import get_hardware_bounds
+
+logger = logging.getLogger("doctune.process_manager")
+
+_SENSITIVE_CLI_FLAGS = ("--teacher-api-key", "--api-key", "--hf-token", "--token")
+
+
+def _redact_command_args(cmd: List[str]) -> List[str]:
+    """Return a copy of cmd with values for sensitive flags redacted."""
+    redacted: List[str] = []
+    skip_next = False
+    for arg in cmd:
+        if skip_next:
+            redacted.append("***REDACTED***")
+            skip_next = False
+            continue
+        if arg in _SENSITIVE_CLI_FLAGS:
+            redacted.append(arg)
+            skip_next = True
+            continue
+        matched_eq = False
+        for flag in _SENSITIVE_CLI_FLAGS:
+            if arg.startswith(f"{flag}="):
+                redacted.append(f"{flag}=***REDACTED***")
+                matched_eq = True
+                break
+        if not matched_eq:
+            redacted.append(arg)
+    return redacted
 
 
 class ProcessManager:
@@ -36,59 +65,60 @@ class ProcessManager:
         """
         Launch a pipeline script asynchronously with live output capture and hardware constraints.
         """
-        if state.active_job is not None:
-            raise RuntimeError(f"A job is already running: {state.active_job.job_type.value}")
+        async with state.gpu_lock:
+            if state.active_job is not None:
+                raise RuntimeError(f"A job is already running: {state.active_job.job_type.value}")
 
-        # Pre-flight hardware & storage safety check
-        bounds = get_hardware_bounds()
-        if not bounds.get("has_sufficient_disk", True):
-            free_d = bounds.get("free_disk_gb", 0)
-            req_d = bounds.get("min_required_disk_gb", 15.0)
-            raise RuntimeError(
-                f"Insufficient disk space to start pipeline: {free_d} GB free, "
-                f"minimum {req_d} GB required to safely store checkpoints without disk exhaustion."
+            # Pre-flight hardware & storage safety check
+            bounds = get_hardware_bounds()
+            if not bounds.get("has_sufficient_disk", True):
+                free_d = bounds.get("free_disk_gb", 0)
+                req_d = bounds.get("min_required_disk_gb", 15.0)
+                raise RuntimeError(
+                    f"Insufficient disk space to start pipeline: {free_d} GB free, "
+                    f"minimum {req_d} GB required to safely store checkpoints without disk exhaustion."
+                )
+
+            python_bin = sys.executable
+
+            # Command: python -u -m <script_module> <args...>
+            cmd = [python_bin, "-u", "-m", script_module] + args
+
+            # Query compute resources configuration
+            resources = config_service.get_compute_resources()
+            cpu_threads = str(resources.get("cpu_threads", 4))
+            gpu_device = str(resources.get("gpu_device", "0")).strip()
+            gpu_count = int(resources.get("gpu_count", 1))
+            max_ram_gb = resources.get("max_ram_gb", 10)
+
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONPATH"] = str(cwd)
+            env["OMP_NUM_THREADS"] = cpu_threads
+            env["MKL_NUM_THREADS"] = cpu_threads
+            env["TORCH_NUM_THREADS"] = cpu_threads
+
+            if gpu_device.lower() in ["cpu", "none", "-1"]:
+                env["CUDA_VISIBLE_DEVICES"] = ""
+            elif gpu_device:
+                env["CUDA_VISIBLE_DEVICES"] = gpu_device
+
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                cwd=str(cwd),
+                env=env,
+                start_new_session=True,
             )
 
-        python_bin = sys.executable
+            self.current_process = process
+            job = state.set_job(job_type=job_type, pid=process.pid, metadata=metadata or {})
 
-        # Command: python -u -m <script_module> <args...>
-        cmd = [python_bin, "-u", "-m", script_module] + args
-
-
-        # Query compute resources configuration
-        resources = config_service.get_compute_resources()
-        cpu_threads = str(resources.get("cpu_threads", 4))
-        gpu_device = str(resources.get("gpu_device", "0")).strip()
-        gpu_count = int(resources.get("gpu_count", 1))
-        max_ram_gb = resources.get("max_ram_gb", 10)
-
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONPATH"] = str(cwd)
-        env["OMP_NUM_THREADS"] = cpu_threads
-        env["MKL_NUM_THREADS"] = cpu_threads
-        env["TORCH_NUM_THREADS"] = cpu_threads
-
-        if gpu_device.lower() in ["cpu", "none", "-1"]:
-            env["CUDA_VISIBLE_DEVICES"] = ""
-        elif gpu_device:
-            env["CUDA_VISIBLE_DEVICES"] = gpu_device
-
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            cwd=str(cwd),
-            env=env,
-        )
-
-        self.current_process = process
-        job = state.set_job(job_type=job_type, pid=process.pid, metadata=metadata or {})
-
+        safe_cmd_str = " ".join(_redact_command_args(cmd))
         await state.add_log(f"--- [START] Job {job.job_id} ({job_type.value}) ---")
         await state.add_log(f"--- [HARDWARE BUDGET] CPU Threads: {cpu_threads} | GPU: {env.get('CUDA_VISIBLE_DEVICES', 'Default')} (Count: {gpu_count}) | RAM Limit: {max_ram_gb} GB ---")
-        await state.add_log(f"Command: {' '.join(cmd)}")
-
+        await state.add_log(f"Command: {safe_cmd_str}")
 
         self._reader_task = asyncio.create_task(self._read_stream(process))
         return True
@@ -120,7 +150,7 @@ class ProcessManager:
                         await state.add_loss_point(step_val, loss_val, epoch_val)
                         parsed_metric = True
                     except Exception as e:
-                        print(f"Error parsing [METRIC_JSON]: {e}")
+                        logger.warning("Error parsing [METRIC_JSON]: %s", e)
                 else:
                     # Regex fallback for standard HuggingFace logging
                     loss_match = metric_pattern.search(line)
@@ -131,8 +161,8 @@ class ProcessManager:
                             epoch_val = float(epoch_match.group(1)) if (epoch_match := epoch_pattern.search(line)) else 0.0
                             await state.add_loss_point(step_val, loss_val, epoch_val)
                             parsed_metric = True
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            logger.debug("Error parsing regex metric line: %s", e)
 
                 # Persist MetricPoint to database
                 if parsed_metric and state.active_job:
@@ -145,8 +175,8 @@ class ProcessManager:
                                 with SessionLocal() as db_m:
                                     db_m.add(MetricPoint(run_id=run_id, step=step_val, epoch=epoch_val, loss=loss_val))
                                     db_m.commit()
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            logger.warning("Failed persisting MetricPoint for run %s: %s", run_id, e)
 
                 await state.add_log(line)
 
@@ -156,7 +186,7 @@ class ProcessManager:
             run_id = state.active_job.metadata.get("run_id") if state.active_job else None
             if run_id:
                 try:
-                    from datetime import datetime, timezone
+                    from datetime import timezone
                     from doctune.db.session import SessionLocal
                     from doctune.db.models import Run, Checkpoint, now_utc
                     if SessionLocal:
@@ -201,7 +231,7 @@ class ProcessManager:
                                                 s3_key=run_id,
                                                 size_mb=sz,
                                             ))
-                                    elif state.active_job.job_type == JobType.MERGING:
+                                    elif state.active_job.job_type == JobType.MERGE:
                                         export_dir_str = state.active_job.metadata.get("export_dir", "output_merged")
                                         export_path = Path(export_dir_str)
                                         if not export_path.is_absolute():
@@ -233,8 +263,8 @@ class ProcessManager:
                                     run_rec.status = "FAILED"
                                     run_rec.error_message = f"Process exited with code {returncode}"
                                 db_r.commit()
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.error("Failed updating Run/Checkpoint status for run %s: %s", run_id, e, exc_info=True)
 
             if returncode == 0:
                 await state.add_log("--- [COMPLETED] Process finished successfully ---")
@@ -253,25 +283,38 @@ class ProcessManager:
             self.current_process = None
 
     async def abort_current_job(self) -> bool:
-        """Terminate the active running process safely."""
-        if not self.current_process or self.current_process.returncode is not None:
+        """Terminate the active running process group safely and reap it."""
+        proc = self.current_process
+        if not proc or proc.returncode is not None:
             return False
 
+        def _signal_group(sig: int) -> None:
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                proc.send_signal(sig)
+
         try:
-            self.current_process.send_signal(signal.SIGINT)
+            _signal_group(signal.SIGINT)
             # Give it 3 seconds to shutdown cleanly
             for _ in range(6):
                 await asyncio.sleep(0.5)
-                if self.current_process.returncode is not None:
+                if proc.returncode is not None:
+                    await proc.wait()
                     return True
 
             # If still alive, terminate firmly
-            self.current_process.terminate()
+            _signal_group(signal.SIGTERM)
             await asyncio.sleep(1.0)
-            if self.current_process.returncode is None:
-                self.current_process.kill()
+            if proc.returncode is None:
+                _signal_group(signal.SIGKILL)
+            await proc.wait()
             return True
         except Exception as e:
+            logger.error("Error aborting process %s: %s", getattr(proc, "pid", None), e)
             await state.add_log(f"Error aborting process: {e}")
             return False
 

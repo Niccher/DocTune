@@ -6,34 +6,57 @@ Uses llama.cpp (or active InferenceManager) for local execution under 3 minutes.
 Computes multi-metric scores: EM, BLEU, ROUGE, refusal rate, and baseline accuracy delta.
 """
 
-import re
-import time
-import json
 import asyncio
 import logging
-from typing import Dict, Any, List, Optional, Callable
+import re
+import time
+from typing import Any, Callable, Dict, List, Optional
 
-from doctune.pipeline.eval.scorers import (
-    exact_match_score,
-    bleu_score,
-    rouge_scores,
-    refusal_score,
-    evaluate_rubric,
-)
 from doctune.pipeline.eval.dataset_100 import BENCHMARK_100_SAMPLES
+from doctune.pipeline.eval.scorers import (
+    bleu_score,
+    evaluate_rubric,
+    exact_match_score,
+    refusal_score,
+    rouge_scores,
+)
 from doctune.services.inference.manager import inference_manager
 
 logger = logging.getLogger("doctune.eval.harness")
 
 
 def extract_choice_answer(raw_text: str) -> str:
-    """Extract multiple-choice letter (A, B, C, D) from raw model output."""
+    """
+    Extract multiple-choice letter (A, B, C, D) from raw model output using anchored patterns.
+    Returns "" for empty responses or inference errors ("[Error: ...]").
+    """
+    if not raw_text:
+        return ""
     clean = raw_text.strip()
-    # Match direct starting letter: "B", "B.", "Answer: B", "(B)"
-    m = re.search(r"\b([A-D])\b", clean)
+    if not clean or clean.startswith("[Error:"):
+        return ""
+
+    # 1. Exact or leading anchored choice: "B", "B.", "(B)", "B)", "B: ..."
+    m = re.match(r"^\s*\(?([A-D])\)?(?:\s*[\.\):\-]|$)", clean)
     if m:
         return m.group(1).upper()
-    return clean[:1].upper() if clean else ""
+
+    # 2. Explicit answer phrasing: "Answer: B", "The correct answer is (C)."
+    m = re.search(r"(?i)(?:the\s+)?(?:correct\s+)?answer\s*(?:is|:)\s*\(?([A-D])\)?(?:\b|[\.\)])", clean)
+    if m:
+        return m.group(1).upper()
+
+    # 3. Explicit option/choice phrasing: "Option B", "Choice (D)"
+    m = re.search(r"(?i)\b(?:option|choice)\s*\(?([A-D])\)?(?:\b|[\.\)])", clean)
+    if m:
+        return m.group(1).upper()
+
+    # 4. Trailing standalone uppercase choice letter: "... therefore B."
+    m = re.search(r"(?:^|\s)\(?([A-D])\)?\.?\s*$", clean)
+    if m:
+        return m.group(1).upper()
+
+    return ""
 
 
 class EvaluationHarness:

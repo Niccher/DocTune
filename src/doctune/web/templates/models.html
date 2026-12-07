@@ -62,18 +62,18 @@
                 <i class="bi bi-check-circle-fill me-1"></i> Active Base Model
               </button>
             {% else %}
-              <button class="btn btn-sm btn-outline-primary w-100 mb-2 btn-set-default" onclick="setDefaultModel('{{ m.id }}', this)">
+              <button type="button" class="btn btn-sm btn-outline-primary w-100 mb-2 btn-set-default" data-model-id="{{ m.id }}">
                 <i class="bi bi-bookmark-check me-1"></i> Set as Base Model
               </button>
             {% endif %}
 
             <div class="d-flex gap-1">
               {% if not m.cached %}
-                <button class="btn btn-sm btn-secondary w-50 btn-download" onclick="downloadModel('{{ m.id }}', this)">
+                <button type="button" class="btn btn-sm btn-secondary w-50 btn-download" data-model-id="{{ m.id }}">
                   <i class="bi bi-download me-1"></i> Download
                 </button>
               {% endif %}
-              <a href="/training?model_id={{ m.id }}" class="btn btn-sm btn-success {{ 'w-100' if m.cached else 'w-50' }}">
+              <a href="/training?model_id={{ m.id | urlencode }}" class="btn btn-sm btn-success {{ 'w-100' if m.cached else 'w-50' }}">
                 <i class="bi bi-play-fill me-1"></i> Train
               </a>
             </div>
@@ -551,10 +551,11 @@ ollama run my-private-model</code></pre>
       if (q.length < 2) return;
 
       const container = document.getElementById('hubCardsContainer');
+      const safeQ = escapeHtml(q);
       container.innerHTML = `
         <div class="col-12 text-center py-4 text-muted">
           <div class="spinner-border spinner-border-sm me-2" role="status"></div>
-          Searching Hugging Face Hub for "${q}"...
+          Searching Hugging Face Hub for &quot;${safeQ}&quot;...
         </div>
       `;
 
@@ -566,12 +567,12 @@ ollama run my-private-model</code></pre>
         } else {
           container.innerHTML = `
             <div class="col-12 text-center py-4 text-muted">
-              <i class="bi bi-search me-1"></i> No text-generation models found matching "${q}".
+              <i class="bi bi-search me-1"></i> No text-generation models found matching &quot;${safeQ}&quot;.
             </div>
           `;
         }
       } catch (err) {
-        container.innerHTML = `<div class="col-12 text-center py-4 text-danger">Search error: ${err}</div>`;
+        container.innerHTML = `<div class="col-12 text-center py-4 text-danger">Search error: ${escapeHtml(err.message || err)}</div>`;
       }
     }, 400);
   }
@@ -586,13 +587,17 @@ ollama run my-private-model</code></pre>
     try {
       const res = await fetch('/api/v1/models/hub');
       const data = await res.json();
-      if (data.status === 'success') {
+      if (res.ok && data.status === 'success') {
         renderModelCards(data.models, data.active_default);
         const activeBtn = document.querySelector(`#modelFilterGroup .btn.active`);
         if (activeBtn) filterModelCards(activeFilter, activeBtn);
+      } else if (window.showSystemWarning) {
+        window.showSystemWarning('Model Hub Warning', data.message || data.detail || 'Could not refresh Hugging Face Hub catalog.');
       }
     } catch (e) {
-      console.error('Failed refreshing hub models:', e);
+      if (window.showSystemWarning) {
+        window.showSystemWarning('Model Hub Error', 'Failed refreshing hub models: ' + (e.message || e));
+      }
     }
   }
 
@@ -602,11 +607,17 @@ ollama run my-private-model</code></pre>
       const isDefault = (m.id === defaultModel);
       const isFree = !m.requires_token;
       const isCached = m.cached;
+      const safeId = escapeHtml(m.id || '');
+      const safeName = escapeHtml(m.name || '');
+      const safeDesc = escapeHtml(m.description || '');
+      const safeParams = escapeHtml(m.params || 'N/A');
+      const safeRam = m.min_ram_gb ? `${escapeHtml(m.min_ram_gb)} GB` : 'N/A';
+      const safeSize = escapeHtml(m.size_gb || 0);
       return `
         <div class="col-12 col-md-6 col-xl-3 model-card-item"
              data-token="${isFree ? 'free' : 'gated'}"
              data-cached="${isCached ? 'cached' : 'not_cached'}"
-             data-search="${m.id} ${m.name}">
+             data-search="${safeId} ${safeName}">
           <div class="p-3 border rounded bg-body-tertiary h-100 d-flex flex-column justify-content-between shadow-sm">
             <div>
               <div class="d-flex justify-content-between align-items-center mb-2">
@@ -614,18 +625,18 @@ ollama run my-private-model</code></pre>
                   ${isFree ? '🟢 Free (No Token)' : '🔒 Gated (Token)'}
                 </span>
                 ${isCached
-                  ? `<span class="badge bg-primary"><i class="bi bi-hdd-fill me-1"></i>${m.size_gb || 0} GB</span>`
+                  ? `<span class="badge bg-primary"><i class="bi bi-hdd-fill me-1"></i>${safeSize} GB</span>`
                   : `<span class="badge bg-secondary">Not Cached</span>`
                 }
               </div>
 
-              <h6 class="fw-bold mb-0 text-truncate" title="${m.name}">${m.name}</h6>
-              <code class="d-block small text-muted mb-2 text-truncate" style="font-size: 0.75rem;">${m.id}</code>
-              <p class="small text-muted mb-2" style="font-size: 0.8rem; min-height: 40px;">${m.description || ''}</p>
+              <h6 class="fw-bold mb-0 text-truncate" title="${safeName}">${safeName}</h6>
+              <code class="d-block small text-muted mb-2 text-truncate" style="font-size: 0.75rem;">${safeId}</code>
+              <p class="small text-muted mb-2" style="font-size: 0.8rem; min-height: 40px;">${safeDesc}</p>
 
               <div class="d-flex justify-content-between small text-muted mb-3 pt-2 border-top">
-                <span><strong>Params:</strong> ${m.params || 'N/A'}</span>
-                <span><strong>Min RAM:</strong> ${m.min_ram_gb ? m.min_ram_gb + ' GB' : 'N/A'}</span>
+                <span><strong>Params:</strong> ${safeParams}</span>
+                <span><strong>Min RAM:</strong> ${safeRam}</span>
               </div>
             </div>
 
@@ -634,19 +645,19 @@ ollama run my-private-model</code></pre>
                 ? `<button class="btn btn-sm btn-outline-success w-100 mb-2" disabled>
                      <i class="bi bi-check-circle-fill me-1"></i> Active Base Model
                    </button>`
-                : `<button class="btn btn-sm btn-outline-primary w-100 mb-2 btn-set-default" onclick="setDefaultModel('${m.id}', this)">
+                : `<button type="button" class="btn btn-sm btn-outline-primary w-100 mb-2 btn-set-default" data-model-id="${safeId}">
                      <i class="bi bi-bookmark-check me-1"></i> Set as Base Model
                    </button>`
               }
 
               <div class="d-flex gap-1">
                 ${!isCached
-                  ? `<button class="btn btn-sm btn-secondary w-50 btn-download" onclick="downloadModel('${m.id}', this)">
+                  ? `<button type="button" class="btn btn-sm btn-secondary w-50 btn-download" data-model-id="${safeId}">
                        <i class="bi bi-download me-1"></i> Download
                      </button>`
                   : ''
                 }
-                <a href="/training?model_id=${encodeURIComponent(m.id)}" class="btn btn-sm btn-success ${isCached ? 'w-100' : 'w-50'}">
+                <a href="/training?model_id=${encodeURIComponent(m.id || '')}" class="btn btn-sm btn-success ${isCached ? 'w-100' : 'w-50'}">
                   <i class="bi bi-play-fill me-1"></i> Train
                 </a>
               </div>
@@ -656,6 +667,18 @@ ollama run my-private-model</code></pre>
       `;
     }).join('');
   }
+
+  document.getElementById('hubCardsContainer')?.addEventListener('click', (e) => {
+    const defaultBtn = e.target.closest('.btn-set-default[data-model-id]');
+    if (defaultBtn) {
+      setDefaultModel(defaultBtn.dataset.modelId, defaultBtn);
+      return;
+    }
+    const dlBtn = e.target.closest('.btn-download[data-model-id]');
+    if (dlBtn) {
+      downloadModel(dlBtn.dataset.modelId, dlBtn);
+    }
+  });
 
   async function setDefaultModel(modelId, btn) {
     if (btn) {
@@ -833,17 +856,26 @@ ollama run my-private-model</code></pre>
       const data = await res.json();
       if (data.status === 'success') {
         statusBox.className = 'alert alert-success py-2 small mb-0';
-        statusBox.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> ${data.message} Run: <code>ollama run ${modelName}</code>`;
+        statusBox.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> ${escapeHtml(data.message)} Run: <code>ollama run ${escapeHtml(modelName)}</code>`;
       } else if (data.status === 'offline') {
         statusBox.className = 'alert alert-warning py-2 small mb-0';
-        statusBox.innerHTML = `<i class="bi bi-exclamation-triangle-fill me-1"></i> ${data.message}`;
+        statusBox.innerHTML = `<i class="bi bi-exclamation-triangle-fill me-1"></i> ${escapeHtml(data.message)}`;
+        if (window.showSystemWarning) {
+          window.showSystemWarning('Ollama Backend Offline', data.message || 'Local Ollama daemon is not reachable.');
+        }
       } else {
         statusBox.className = 'alert alert-danger py-2 small mb-0';
-        statusBox.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> ${data.message || 'Registration failed'}`;
+        statusBox.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> ${escapeHtml(data.message || 'Registration failed')}`;
+        if (window.showSystemWarning) {
+          window.showSystemWarning('Ollama / Converter Error', data.message || 'Model registration failed.');
+        }
       }
     } catch (err) {
       statusBox.className = 'alert alert-danger py-2 small mb-0';
-      statusBox.innerHTML = 'Error: ' + err.message;
+      statusBox.textContent = 'Error: ' + err.message;
+      if (window.showSystemWarning) {
+        window.showSystemWarning('Ollama / Converter Error', err.message);
+      }
     }
   }
 
@@ -874,16 +906,17 @@ ollama run my-private-model</code></pre>
       const data = await res.json();
       if (res.ok && data.status === 'success') {
         box.className = 'alert alert-success py-2 small mt-3 mb-0';
-        box.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> Model uploaded! <a href="${data.url}" target="_blank" class="alert-link text-decoration-none">View on Hugging Face <i class="bi bi-box-arrow-up-right"></i></a>`;
+        const safeUrl = (typeof data.url === 'string' && /^https?:\/\//i.test(data.url)) ? escapeHtml(data.url) : '#';
+        box.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> Model uploaded! <a href="${safeUrl}" target="_blank" rel="noopener noreferrer" class="alert-link text-decoration-none">View on Hugging Face <i class="bi bi-box-arrow-up-right"></i></a>`;
         showToast('Model pushed to Hugging Face successfully!', 'success');
       } else {
         box.className = 'alert alert-danger py-2 small mt-3 mb-0';
-        box.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> ${data.message || 'Push failed'}`;
+        box.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> ${escapeHtml(data.message || 'Push failed')}`;
         showToast(data.message || 'Failed to push model', 'error');
       }
     } catch (err) {
       box.className = 'alert alert-danger py-2 small mt-3 mb-0';
-      box.innerHTML = 'Error: ' + err.message;
+      box.textContent = 'Error: ' + err.message;
       showToast('Error: ' + err.message, 'error');
     } finally {
       btn.disabled = false;

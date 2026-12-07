@@ -843,7 +843,7 @@ document.addEventListener("DOMContentLoaded", function () {
       const data = await res.json();
 
       if (res.ok) {
-        saveFeedback.innerHTML = `<span class="text-success"><i class="bi bi-check-circle-fill me-1"></i> ${data.message}</span>`;
+        saveFeedback.innerHTML = `<span class="text-success"><i class="bi bi-check-circle-fill me-1"></i> ${escapeHtml(data.message)}</span>`;
         // Refresh compute input values if clamped
         if (data.settings && data.settings.compute_resources) {
           const cr = data.settings.compute_resources;
@@ -852,10 +852,10 @@ document.addEventListener("DOMContentLoaded", function () {
           if (cr.gpu_count !== undefined) document.getElementById("res_gpu_count").value = cr.gpu_count;
         }
       } else {
-        saveFeedback.innerHTML = `<span class="text-danger"><i class="bi bi-exclamation-triangle-fill me-1"></i> ${data.detail || "Failed to save"}</span>`;
+        saveFeedback.innerHTML = `<span class="text-danger"><i class="bi bi-exclamation-triangle-fill me-1"></i> ${escapeHtml(data.detail || "Failed to save")}</span>`;
       }
     } catch (err) {
-      saveFeedback.innerHTML = `<span class="text-danger"><i class="bi bi-exclamation-triangle-fill me-1"></i> Error: ${err.message}</span>`;
+      saveFeedback.innerHTML = `<span class="text-danger"><i class="bi bi-exclamation-triangle-fill me-1"></i> Error: ${escapeHtml(err.message)}</span>`;
     } finally {
       saveBtn.disabled = false;
       saveBtn.innerHTML = `<i class="bi bi-check2-circle me-1"></i> Save Configuration`;
@@ -927,14 +927,14 @@ document.addEventListener("DOMContentLoaded", function () {
       hfFeedback.classList.remove("d-none");
       if (data.valid) {
         hfFeedback.className = "alert alert-success py-2 small mt-2";
-        hfFeedback.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> <strong>Valid Token!</strong> ${data.message || ""}`;
+        hfFeedback.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> <strong>Valid Token!</strong> ${escapeHtml(data.message || "")}`;
       } else {
         hfFeedback.className = "alert alert-danger py-2 small mt-2";
-        hfFeedback.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> <strong>Validation Failed:</strong> ${data.error || "Unknown error"}`;
+        hfFeedback.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> <strong>Validation Failed:</strong> ${escapeHtml(data.error || "Unknown error")}`;
       }
     } catch (err) {
       hfFeedback.className = "alert alert-danger py-2 small mt-2";
-      hfFeedback.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> <strong>Network error:</strong> ${err.message}`;
+      hfFeedback.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> <strong>Network error:</strong> ${escapeHtml(err.message)}`;
       hfFeedback.classList.remove("d-none");
     } finally {
       testHfBtn.disabled = false;
@@ -965,7 +965,7 @@ document.addEventListener("DOMContentLoaded", function () {
     } catch (err) {
       pathResultsBox.classList.remove("d-none");
       pathMessage.className = "alert alert-danger py-2 small mb-0";
-      pathMessage.innerHTML = `<i class="bi bi-exclamation-triangle-fill me-1"></i> Failed to verify paths: ${err.message}`;
+      pathMessage.innerHTML = `<i class="bi bi-exclamation-triangle-fill me-1"></i> Failed to verify paths: ${escapeHtml(err.message)}`;
     } finally {
       checkPathsBtn.disabled = false;
       checkPathsBtn.innerHTML = `<i class="bi bi-folder-check me-1"></i> Verify & Create Directories`;
@@ -998,14 +998,14 @@ document.addEventListener("DOMContentLoaded", function () {
 
       if (data.success) {
         webhookFeedback.className = "alert alert-success py-2 small mt-2";
-        webhookFeedback.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> ${data.message}`;
+        webhookFeedback.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> ${escapeHtml(data.message)}`;
       } else {
         webhookFeedback.className = "alert alert-danger py-2 small mt-2";
-        webhookFeedback.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> <strong>Ping failed:</strong> ${data.error || "Unknown error"}`;
+        webhookFeedback.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> <strong>Ping failed:</strong> ${escapeHtml(data.error || data.detail || "Unknown error")}`;
       }
     } catch (err) {
       webhookFeedback.className = "alert alert-danger py-2 small mt-2";
-      webhookFeedback.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> Error: ${err.message}`;
+      webhookFeedback.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> Error: ${escapeHtml(err.message)}`;
       webhookFeedback.classList.remove("d-none");
     } finally {
       testWebhookBtn.disabled = false;
@@ -1065,15 +1065,15 @@ document.addEventListener("DOMContentLoaded", function () {
 
       if (data.valid) {
         qaFeedback.className = "alert alert-success py-2 small mt-2";
-        qaFeedback.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> <strong>Connected!</strong> ${data.message} ` +
-          (data.models && data.models.length ? `<span class="badge bg-success-subtle text-success border ms-1">${data.models.length} model(s) available</span>` : "");
+        qaFeedback.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> <strong>Connected!</strong> ${escapeHtml(data.message)} ` +
+          (data.models && data.models.length ? `<span class="badge bg-success-subtle text-success border ms-1">${escapeHtml(data.models.length)} model(s) available</span>` : "");
       } else {
         qaFeedback.className = "alert alert-danger py-2 small mt-2";
-        qaFeedback.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> <strong>Connection Failed:</strong> ${data.error || "Unable to reach endpoint"}`;
+        qaFeedback.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> <strong>Connection Failed:</strong> ${escapeHtml(data.error || "Unable to reach endpoint")}`;
       }
     } catch (err) {
       qaFeedback.className = "alert alert-danger py-2 small mt-2";
-      qaFeedback.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> Error: ${err.message}`;
+      qaFeedback.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i> Error: ${escapeHtml(err.message)}`;
       qaFeedback.classList.remove("d-none");
     } finally {
       qaTestBtn.disabled = false;
@@ -1099,7 +1099,7 @@ document.addEventListener("DOMContentLoaded", function () {
     pullQaBtn.disabled = true;
     pullQaBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span> Pulling...';
     qaPullContainer.classList.remove("d-none");
-    qaPullStatusText.innerHTML = `<span class="spinner-border spinner-border-sm me-1 text-primary"></span> Initiating pull for <code>${targetModel}</code>...`;
+    qaPullStatusText.innerHTML = `<span class="spinner-border spinner-border-sm me-1 text-primary"></span> Initiating pull for <code>${escapeHtml(targetModel)}</code>...`;
     qaPullPercentText.innerText = "0%";
     qaPullProgressBar.style.width = "0%";
     qaPullProgressBar.className = "progress-bar progress-bar-striped progress-bar-animated bg-success";
@@ -1136,7 +1136,7 @@ document.addEventListener("DOMContentLoaded", function () {
             qaPullProgressBar.style.width = "100%";
             qaPullPercentText.innerText = "100%";
             qaPullPercentText.className = "badge bg-success";
-            qaPullStatusText.innerHTML = `<i class="bi bi-check-circle-fill text-success me-1"></i> ${statusData.detail || "Model downloaded and ready!"}`;
+            qaPullStatusText.innerHTML = `<i class="bi bi-check-circle-fill text-success me-1"></i> ${escapeHtml(statusData.detail || "Model downloaded and ready!")}`;
             pullQaBtn.disabled = false;
             pullQaBtn.innerHTML = '<i class="bi bi-cloud-arrow-down"></i> Pull Model';
             showToast(`Model ${targetModel} is ready!`, "success");
@@ -1148,7 +1148,7 @@ document.addEventListener("DOMContentLoaded", function () {
             qaPullProgressBar.className = "progress-bar bg-danger";
             qaPullPercentText.innerText = "Failed";
             qaPullPercentText.className = "badge bg-danger";
-            qaPullStatusText.innerHTML = `<i class="bi bi-x-circle-fill text-danger me-1"></i> ${statusData.error || "Download failed"}`;
+            qaPullStatusText.innerHTML = `<i class="bi bi-x-circle-fill text-danger me-1"></i> ${escapeHtml(statusData.error || "Download failed")}`;
             pullQaBtn.disabled = false;
             pullQaBtn.innerHTML = '<i class="bi bi-cloud-arrow-down"></i> Pull Model';
             showToast(`Failed downloading ${targetModel}`, "error");
@@ -1156,7 +1156,7 @@ document.addEventListener("DOMContentLoaded", function () {
             const prog = statusData.progress || 10;
             qaPullProgressBar.style.width = prog + "%";
             qaPullPercentText.innerText = prog + "%";
-            qaPullStatusText.innerHTML = `<span class="spinner-border spinner-border-sm me-1 text-primary"></span> ${statusData.detail || "Downloading model layers..."}`;
+            qaPullStatusText.innerHTML = `<span class="spinner-border spinner-border-sm me-1 text-primary"></span> ${escapeHtml(statusData.detail || "Downloading model layers...")}`;
           }
         } catch (err) {
           clearInterval(qaPullPollTimer);
@@ -1262,11 +1262,12 @@ document.addEventListener("DOMContentLoaded", function () {
       }
       let html = "";
       for (const log of data.logs) {
-        const timeStr = log.timestamp ? log.timestamp.slice(0, 19).replace("T", " ") : "Just now";
+        const timeStr = escapeHtml(log.timestamp ? log.timestamp.slice(0, 19).replace("T", " ") : "Just now");
+        const safeStatus = escapeHtml(log.status || "UNKNOWN");
         const isSuccess = log.status === "SUCCESS" || log.status === "RUNNING" || log.status === "QUEUED";
         const statusBadge = isSuccess
-          ? `<span class="badge bg-success-subtle text-success border border-success-subtle">${log.status}</span>`
-          : `<span class="badge bg-danger-subtle text-danger border border-danger-subtle">${log.status}</span>`;
+          ? `<span class="badge bg-success-subtle text-success border border-success-subtle">${safeStatus}</span>`
+          : `<span class="badge bg-danger-subtle text-danger border border-danger-subtle">${safeStatus}</span>`;
 
         let sevBadge = '<span class="badge bg-info-subtle text-info border">INFO</span>';
         if (log.severity === "CRITICAL") {
@@ -1275,32 +1276,45 @@ document.addEventListener("DOMContentLoaded", function () {
           sevBadge = '<span class="badge bg-warning text-dark border-0 fw-bold">WARN</span>';
         }
 
+        const safeMethod = escapeHtml(log.request_method || "");
+        const safeEndpoint = escapeHtml(log.endpoint || "");
+        const safeReqId = escapeHtml(log.request_id || "");
+        const safeReqIdShort = escapeHtml(log.request_id ? String(log.request_id).slice(0, 9) : "");
+        const safeDuration = (log.duration_ms !== null && log.duration_ms !== undefined) ? escapeHtml(log.duration_ms) : "";
+        const safeAction = escapeHtml(log.action || "");
+        const safeResourceType = escapeHtml(log.resource_type || "");
+        const safeResourceId = escapeHtml(log.resource_id || "-");
+        const safeActorName = escapeHtml(log.actor_name || "System");
+        const safeActorIp = escapeHtml(log.actor_ip || "127.0.0.1");
+        const safeSeverity = escapeHtml(log.severity || "INFO");
+        const safeUa = escapeHtml(log.user_agent || "");
+
         const methodBadge = log.request_method
-          ? `<span class="badge bg-dark-subtle text-dark border font-monospace py-0 px-1">${log.request_method}</span>`
+          ? `<span class="badge bg-dark-subtle text-dark border font-monospace py-0 px-1">${safeMethod}</span>`
           : "";
         const endpointSpan = log.endpoint
-          ? `<span class="small font-monospace text-muted text-truncate d-inline-block align-middle" style="max-width: 120px;" title="${log.endpoint}">${log.endpoint}</span>`
+          ? `<span class="small font-monospace text-muted text-truncate d-inline-block align-middle" style="max-width: 120px;" title="${safeEndpoint}">${safeEndpoint}</span>`
           : '<span class="small text-muted">-</span>';
-        const durSpan = (log.duration_ms !== null && log.duration_ms !== undefined)
-          ? `<span title="Execution Latency"><i class="bi bi-stopwatch"></i> ${log.duration_ms}ms</span>`
+        const durSpan = safeDuration !== ""
+          ? `<span title="Execution Latency"><i class="bi bi-stopwatch"></i> ${safeDuration}ms</span>`
           : "";
         const reqSpan = log.request_id
-          ? `<span class="badge bg-light text-muted border font-monospace py-0" title="Request ID: ${log.request_id}">${log.request_id.slice(0, 9)}..</span>`
+          ? `<span class="badge bg-light text-muted border font-monospace py-0" title="Request ID: ${safeReqId}">${safeReqIdShort}..</span>`
           : "";
 
         const detailStr = log.details ? (typeof log.details === "object" ? JSON.stringify(log.details) : String(log.details)) : "{}";
-        const escaped = detailStr.replace(/'/g, "&#39;");
+        const safeDetails = escapeHtml(detailStr);
 
         const detailsBtn = `
           <button type="button" class="btn btn-sm btn-outline-secondary btn-view-audit-details py-0 px-2"
-            data-details='${escaped}'
-            data-reqid='${log.request_id || ""}'
-            data-severity='${log.severity || "INFO"}'
-            data-status='${log.status || "SUCCESS"}'
-            data-method='${log.request_method || ""}'
-            data-endpoint='${log.endpoint || ""}'
-            data-duration='${log.duration_ms !== null && log.duration_ms !== undefined ? log.duration_ms : ""}'
-            data-ua='${(log.user_agent || "").replace(/'/g, "&#39;")}'>
+            data-details="${safeDetails}"
+            data-reqid="${safeReqId}"
+            data-severity="${safeSeverity}"
+            data-status="${safeStatus}"
+            data-method="${safeMethod}"
+            data-endpoint="${safeEndpoint}"
+            data-duration="${safeDuration}"
+            data-ua="${safeUa}">
             <i class="bi bi-eye"></i> View
           </button>
         `;
@@ -1311,16 +1325,16 @@ document.addEventListener("DOMContentLoaded", function () {
             <td>
               <div class="d-flex align-items-center gap-1">
                 ${sevBadge}
-                <span class="badge bg-secondary-subtle text-secondary border font-monospace">${log.action}</span>
+                <span class="badge bg-secondary-subtle text-secondary border font-monospace">${safeAction}</span>
               </div>
             </td>
             <td>
-              <div class="fw-semibold">${log.resource_type}</div>
-              <div class="text-muted small font-monospace text-truncate" style="max-width: 220px;" title="${log.resource_id || "-"}">${log.resource_id || "-"}</div>
+              <div class="fw-semibold">${safeResourceType}</div>
+              <div class="text-muted small font-monospace text-truncate" style="max-width: 220px;" title="${safeResourceId}">${safeResourceId}</div>
             </td>
             <td>
-              <div><strong>${log.actor_name || "System"}</strong></div>
-              <div class="text-muted small">${log.actor_ip || "127.0.0.1"}</div>
+              <div><strong>${safeActorName}</strong></div>
+              <div class="text-muted small">${safeActorIp}</div>
             </td>
             <td>
               <div>${methodBadge} ${endpointSpan}</div>
@@ -1333,6 +1347,9 @@ document.addEventListener("DOMContentLoaded", function () {
       }
       auditTbody.innerHTML = html;
     } catch (err) {
+      if (window.showSystemWarning) {
+        window.showSystemWarning("Audit Log Backend Error", "Failed loading audit logs: " + err.message);
+      }
       showToast("Failed loading audit logs: " + err.message, "error");
     }
   }

@@ -4,42 +4,15 @@ pipeline/train_qlora.py
 QLoRA (Quantized LoRA) fine-tuning in 4-bit.
 """
 
-import time
-import json
 import argparse
+import json
 from pathlib import Path
 from typing import Optional
 
 try:
-    import torch
-    from datasets import load_dataset
-    from transformers import AutoModelForCausalLM, BitsAndBytesConfig, TrainerCallback
-    from peft import LoraConfig, prepare_model_for_kbit_training, get_peft_model
-    from trl import SFTTrainer, SFTConfig
+    from doctune.pipeline.common import Config
 except ImportError:
-    torch = None
-    load_dataset = None
-    AutoModelForCausalLM = None
-    BitsAndBytesConfig = None
-    TrainerCallback = object
-    LoraConfig = None
-    prepare_model_for_kbit_training = None
-    get_peft_model = None
-    SFTTrainer = None
-    SFTConfig = None
-
-try:
-    from doctune.pipeline.common import Config, get_tokenizer, print_trainable_parameters
-except ImportError:
-    from common import Config, get_tokenizer, print_trainable_parameters
-
-
-class MetricLoggingCallback(TrainerCallback):
-    """Logs metrics in structured JSON format for web dashboard consumption."""
-    def on_log(self, args, state, control, logs=None, **kwargs):
-        if logs:
-            payload = {"step": state.global_step, "epoch": round(state.epoch or 0, 4), **logs}
-            print(f"[METRIC_JSON] {json.dumps(payload)}", flush=True)
+    from common import Config
 
 
 def train(cfg: Config, callbacks: Optional[list] = None, resume_from_checkpoint: Optional[str] = None) -> Path:
@@ -58,7 +31,7 @@ def main(config_path: Optional[str] = None, resume_checkpoint: Optional[str] = N
         with open(config_path, "r", encoding="utf-8") as f:
             cfg = Config.from_dict(json.load(f))
     else:
-        cfg = Config()
+        cfg = Config.load()
     train(cfg, resume_from_checkpoint=resume_checkpoint)
 
 

@@ -3,14 +3,16 @@ pipeline/rag/embeddings.py
 --------------------------
 Modular embedding generator supporting local sentence-transformers models
 (BAAI/bge-small-en-v1.5, all-MiniLM-L6-v2), external gateway endpoints
-(Ollama/OpenAI /v1/embeddings), and resilient dense fallback.
+(Ollama/OpenAI /v1/embeddings), and explicit offline fallback.
+Prevents silently mixing MD5 hash vectors into neural embedding collections.
 """
 
-import os
-import math
 import hashlib
 import logging
-from typing import List, Optional, Union
+import math
+import os
+from typing import List, Optional
+
 import numpy as np
 
 logger = logging.getLogger("doctune.rag.embeddings")
@@ -38,6 +40,18 @@ class EmbeddingService:
         self.gateway_url = gateway_url or os.getenv("RAG_EMBEDDING_GATEWAY_URL")
         self.gateway_api_key = gateway_api_key or os.getenv("RAG_EMBEDDING_API_KEY", "not-needed")
         self._local_model = None
+        self._active_backend: Optional[str] = None  # "sentence_transformers", "gateway", or "hash_fallback"
+
+    @property
+    def embedding_space_id(self) -> str:
+        """Identifier of the active vector space to prevent mixing incompatible spaces."""
+        if self._active_backend in ("sentence_transformers", "gateway"):
+            return f"neural:{self.model_name}"
+        if self._active_backend == "hash_fallback":
+            return f"hash_fallback:{self.dimensions}"
+        if HAS_SENTENCE_TRANSFORMERS or self.gateway_url:
+            return f"neural:{self.model_name}"
+        return f"hash_fallback:{self.dimensions}"
 
     def _get_local_model(self):
         if not HAS_SENTENCE_TRANSFORMERS:
@@ -54,7 +68,7 @@ class EmbeddingService:
     def _fallback_embedding(self, text: str) -> List[float]:
         """
         Deterministic, zero-external-dependency normalized dense vector fallback (384-dim).
-        Used when sentence-transformers weights are downloading or offline in constrained environments.
+        Only used when no neural embedding backend is active.
         """
         vec = [0.0] * self.dimensions
         words = text.lower().split()
@@ -62,20 +76,22 @@ class EmbeddingService:
             return vec
 
         for word in words:
-            # Hash word into bucket indices with pseudo-random projection
             h = int(hashlib.md5(word.encode("utf-8")).hexdigest(), 16)
             idx = h % self.dimensions
             val = ((h >> 4) % 1000) / 1000.0 - 0.5
             vec[idx] += val
 
-        # L2-normalize
         norm = math.sqrt(sum(v * v for v in vec))
         if norm > 0:
             vec = [v / norm for v in vec]
         return vec
 
     def embed_texts(self, texts: List[str]) -> List[List[float]]:
-        """Generate normalized vector embeddings for a batch of strings."""
+        """
+        Generate normalized vector embeddings for a batch of strings.
+        Once a neural backend is active, failures raise RuntimeError instead of
+        silently injecting incompatible hash vectors into a neural collection.
+        """
         if not texts:
             return []
 
@@ -89,11 +105,17 @@ class EmbeddingService:
                     show_progress_bar=False,
                     normalize_embeddings=True,
                 )
+                self._active_backend = "sentence_transformers"
                 if isinstance(embeddings, np.ndarray):
                     return embeddings.tolist()
                 return [list(e) for e in embeddings]
             except Exception as e:
-                logger.warning("SentenceTransformer encode error: %s. Using fallback.", e)
+                if self._active_backend == "sentence_transformers":
+                    raise RuntimeError(
+                        f"Neural embedding model '{self.model_name}' failed during encode; "
+                        f"refusing to silently mix hash fallback vectors into neural space: {e}"
+                    ) from e
+                logger.warning("SentenceTransformer encode error: %s.", e)
 
         # 2. Try external gateway if configured
         if self.gateway_url:
@@ -113,15 +135,27 @@ class EmbeddingService:
                         json={"model": self.model_name, "input": texts},
                         headers=headers,
                     )
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        raw_data = data.get("data", [])
-                        raw_data.sort(key=lambda x: x.get("index", 0))
-                        return [item["embedding"] for item in raw_data]
+                    resp.raise_for_status()
+                    data = resp.json()
+                    raw_data = data.get("data", [])
+                    raw_data.sort(key=lambda x: x.get("index", 0))
+                    self._active_backend = "gateway"
+                    return [item["embedding"] for item in raw_data]
             except Exception as e:
-                logger.warning("Gateway embeddings error: %s. Using fallback.", e)
+                raise RuntimeError(
+                    f"Configured embedding gateway '{self.gateway_url}' failed; "
+                    f"refusing to silently mix hash fallback vectors into neural space: {e}"
+                ) from e
 
-        # 3. Deterministic dense fallback
+        # Never downgrade an already-active neural session to MD5 hash vectors
+        if self._active_backend in ("sentence_transformers", "gateway"):
+            raise RuntimeError(
+                f"Active neural embedding backend '{self._active_backend}' is unavailable; "
+                "refusing to silently fall back to incompatible hash vectors."
+            )
+
+        # 3. Deterministic offline fallback (only when no neural backend is configured/available)
+        self._active_backend = "hash_fallback"
         return [self._fallback_embedding(t) for t in texts]
 
     def embed_query(self, query: str) -> List[float]:

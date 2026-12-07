@@ -1,28 +1,30 @@
 """
 pipeline/prepare_data.py
 ------------------------
-Turn a folder of private documents (PDF, DOCX, CSV) into a clean
+Turn a folder of private documents (PDF, DOCX, CSV, TXT, MD) into a clean
 instruction-tuning JSONL file that can be used by the training scripts.
 """
 
-import os
-import json
-import time
 import argparse
+import hashlib
+import json
 import logging
+import os
+import re
 import threading
-from datetime import datetime
-from typing import Optional, List, Dict, Any, Tuple
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from pathlib import Path
+from typing import Optional, Set, Tuple
 
 logger = logging.getLogger("doctune.prepare_data")
 
 try:
     import polars as pl
-    from pypdf import PdfReader
     from docx import Document
     from openai import OpenAI
+    from pypdf import PdfReader
 except ImportError:
     pl = None
     PdfReader = None
@@ -30,9 +32,9 @@ except ImportError:
     OpenAI = None
 
 try:
-    from doctune.pipeline.common import DATA_DIR, RAW_DOCS_DIR, DEFAULT_JSONL, CONFIG_FILE
+    from doctune.pipeline.common import CONFIG_FILE, DATA_DIR, DEFAULT_JSONL, RAW_DOCS_DIR
 except ImportError:
-    from common import DATA_DIR, RAW_DOCS_DIR, DEFAULT_JSONL, CONFIG_FILE
+    from common import CONFIG_FILE, DATA_DIR, DEFAULT_JSONL, RAW_DOCS_DIR
 
 
 def load_settings_defaults() -> dict:
@@ -40,7 +42,7 @@ def load_settings_defaults() -> dict:
     defaults = {
         "teacher_url": "http://localhost:8000/v1",
         "teacher_model": "Qwen/Qwen2.5-72B-Instruct",
-        "teacher_api_key": "not-needed",
+        "teacher_api_key": os.environ.get("TEACHER_API_KEY") or "not-needed",
         "max_chunks": 3,
         "chunk_size": 1000,
         "overlap": 150,
@@ -92,13 +94,12 @@ DEFAULT_CHUNK_OVERLAP = _INITIAL_DEFAULTS["overlap"]
 DEFAULT_MAX_WORKERS = _INITIAL_DEFAULTS["workers"]
 
 
-
 # ============================================================
 # TEXT EXTRACTION
 # ============================================================
 def extract_text(file_path: Path) -> str:
     """
-    Extract clean plain text from PDF, DOCX or CSV.
+    Extract clean plain text from PDF, DOCX, CSV, TXT, or MD.
     Returns empty string on failure so the pipeline can continue.
     """
     ext = file_path.suffix.lower()
@@ -117,6 +118,9 @@ def extract_text(file_path: Path) -> str:
             df = pl.read_csv(str(file_path))
             rows = [str(row) for row in df.iter_rows(named=True)]
             return "\n".join(rows)
+
+        elif ext in (".txt", ".md"):
+            return file_path.read_text(encoding="utf-8", errors="replace")
 
     except Exception as e:
         print(f"[WARN] Failed to read {file_path.name}: {e}")
@@ -145,6 +149,12 @@ def chunk_text(text: str, chunk_size: int, overlap: int) -> list[str]:
             chunks.append(chunk)
 
     return chunks
+
+
+def _normalized_question_hash(question: str) -> str:
+    """Compute canonical hash of a normalized question string for deduplication."""
+    norm = re.sub(r"\s+", " ", question.strip().lower())
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
 def extract_json_object(content: str) -> dict:
@@ -241,7 +251,6 @@ Document excerpt:
                     )
                 except Exception as param_err:
                     if "response_format" in str(param_err).lower():
-                        # Fallback for llama.cpp / engines that reject response_format parameter
                         response = client.chat.completions.create(
                             model=model,
                             messages=[{"role": "user", "content": user_prompt}],
@@ -288,16 +297,28 @@ Document excerpt:
 # ============================================================
 # PER-FILE PROCESSING
 # ============================================================
-def process_one_file(file_path: Path, client: OpenAI, model: str,
-                     output_file: Path, max_chunks: int,
-                     chunk_size: int, overlap: int,
-                     redact_pii: bool = True, pii_mode: str = "placeholder",
-                     write_lock: Optional[threading.Lock] = None) -> tuple:
+def process_one_file(
+    file_path: Path,
+    client: OpenAI,
+    model: str,
+    output_file: Path,
+    max_chunks: int,
+    chunk_size: int,
+    overlap: int,
+    redact_pii: bool = True,
+    pii_mode: str = "placeholder",
+    write_lock: Optional[threading.Lock] = None,
+    seen_question_hashes: Optional[Set[str]] = None,
+) -> tuple:
     t_start = time.time()
     text = extract_text(file_path)
     if not text:
         elapsed = round(time.time() - t_start, 2)
-        return (0, {"file": file_path.name, "counts": {}, "excerpts": [], "chunks": 0, "words": 0, "duration_sec": elapsed}, "Empty or unparseable document text")
+        return (
+            0,
+            {"file": file_path.name, "counts": {}, "excerpts": [], "chunks": 0, "words": 0, "duration_sec": elapsed},
+            "Empty or unparseable document text",
+        )
 
     word_count = len(text.split())
     pii_counts = {}
@@ -309,10 +330,11 @@ def process_one_file(file_path: Path, client: OpenAI, model: str,
             from pii_redactor import PIIRedactor
         redactor = PIIRedactor(mode=pii_mode)
         raw_matches = redactor.analyze(text)
+        # Never persist raw PII to audit logs; store masked/redacted previews only
         for m in raw_matches[:10]:
             pii_excerpts.append({
                 "entity": m["entity"],
-                "text": m["text"],
+                "text": redactor.mask_value(m["entity"], m["text"]),
                 "start": m["start"],
                 "end": m["end"],
             })
@@ -325,51 +347,71 @@ def process_one_file(file_path: Path, client: OpenAI, model: str,
     for chunk in chunks:
         records, err = synthesize_qa(client, model, chunk)
         if records:
+            def _write_records(recs: list[dict]) -> int:
+                count = 0
+                with open(output_file, "a", encoding="utf-8") as f:
+                    for record in recs:
+                        # Attach source_doc metadata for document-grouped train/val splitting
+                        record["source_doc"] = file_path.name
+                        if seen_question_hashes is not None:
+                            user_msgs = [m.get("content", "") for m in record.get("messages", []) if m.get("role") == "user"]
+                            q_text = user_msgs[0] if user_msgs else ""
+                            if q_text:
+                                q_hash = _normalized_question_hash(q_text)
+                                if q_hash in seen_question_hashes:
+                                    continue
+                                seen_question_hashes.add(q_hash)
+                        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                        count += 1
+                return count
+
             if write_lock:
                 with write_lock:
-                    with open(output_file, "a", encoding="utf-8") as f:
-                        for record in records:
-                            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    written += _write_records(records)
             else:
-                with open(output_file, "a", encoding="utf-8") as f:
-                    for record in records:
-                        f.write(json.dumps(record, ensure_ascii=False) + "\n")
-            written += len(records)
+                written += _write_records(records)
         elif err:
             last_err = err
 
     elapsed = round(time.time() - t_start, 2)
-    return (written, {
-        "file": file_path.name,
-        "counts": pii_counts,
-        "excerpts": pii_excerpts,
-        "chunks": len(chunks),
-        "words": word_count,
-        "duration_sec": elapsed,
-    }, last_err)
+    return (
+        written,
+        {
+            "file": file_path.name,
+            "counts": pii_counts,
+            "excerpts": pii_excerpts,
+            "chunks": len(chunks),
+            "words": word_count,
+            "duration_sec": elapsed,
+        },
+        last_err,
+    )
 
 
 # ============================================================
 # MAIN
 # ============================================================
-def run_preparation(docs_dir: Path = RAW_DOCS_DIR,
-                    output_file: Path = DEFAULT_JSONL,
-                    teacher_url: str = DEFAULT_TEACHER_BASE_URL,
-                    teacher_model: str = DEFAULT_TEACHER_MODEL,
-                    teacher_api_key: str = DEFAULT_TEACHER_API_KEY,
-                    max_chunks: int = DEFAULT_MAX_CHUNKS,
-                    chunk_size: int = DEFAULT_CHUNK_SIZE,
-                    overlap: int = DEFAULT_CHUNK_OVERLAP,
-                    max_workers: int = DEFAULT_MAX_WORKERS,
-                    redact_pii: bool = True,
-                    pii_mode: str = "placeholder",
-                    dataset_name: Optional[str] = None,
-                    run_id: Optional[str] = None):
+def run_preparation(
+    docs_dir: Path = RAW_DOCS_DIR,
+    output_file: Path = DEFAULT_JSONL,
+    teacher_url: str = DEFAULT_TEACHER_BASE_URL,
+    teacher_model: str = DEFAULT_TEACHER_MODEL,
+    teacher_api_key: Optional[str] = None,
+    max_chunks: int = DEFAULT_MAX_CHUNKS,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    overlap: int = DEFAULT_CHUNK_OVERLAP,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+    redact_pii: bool = True,
+    pii_mode: str = "placeholder",
+    dataset_name: Optional[str] = None,
+    run_id: Optional[str] = None,
+):
     start_time = time.time()
+    output_file = Path(output_file)
+    docs_dir = Path(docs_dir)
 
     # Resolve target output file based on optional custom dataset_name
     if dataset_name and dataset_name.strip():
-        import re
         clean_slug = re.sub(r"[^a-zA-Z0-9_-]", "_", dataset_name.strip()).strip("_") or "private_docs"
         output_file = DATA_DIR / f"{clean_slug}.jsonl"
 
@@ -408,10 +450,6 @@ def run_preparation(docs_dir: Path = RAW_DOCS_DIR,
         )
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
-    if output_file.exists():
-        output_file.unlink()
-        notify_log("INFO", f"Removed previous {output_file.name}")
-
     try:
         from doctune.services.storage_service import storage_service
         synced_count = storage_service.sync_bucket_to_dir(storage_service.bucket_docs, docs_dir)
@@ -420,7 +458,10 @@ def run_preparation(docs_dir: Path = RAW_DOCS_DIR,
     except Exception as e:
         print(f"[STORAGE NOTICE] Document sync from S3 skipped or failed: {e}")
 
-    patterns = ["*.pdf", "*.docx", "*.csv", "*.PDF", "*.DOCX", "*.CSV"]
+    patterns = [
+        "*.pdf", "*.docx", "*.csv", "*.txt", "*.md",
+        "*.PDF", "*.DOCX", "*.CSV", "*.TXT", "*.MD",
+    ]
     all_files = []
     for pattern in patterns:
         all_files.extend(docs_dir.glob(pattern))
@@ -429,17 +470,18 @@ def run_preparation(docs_dir: Path = RAW_DOCS_DIR,
     notify_log("INFO", f"Found {len(all_files)} documents to process in {docs_dir}")
 
     if not all_files:
-        notify_log("WARN", f"No documents found. Please upload PDF / DOCX / CSV files into: {docs_dir}")
+        notify_log("WARN", f"No documents found. Please upload PDF / DOCX / CSV / TXT / MD files into: {docs_dir}")
         return 0
 
     effective_url = resolve_teacher_url(teacher_url)
-    effective_key = teacher_api_key.strip() if teacher_api_key and teacher_api_key.strip() else "not-needed"
+    resolved_key = teacher_api_key or os.environ.get("TEACHER_API_KEY") or DEFAULT_TEACHER_API_KEY
+    effective_key = resolved_key.strip() if resolved_key and resolved_key.strip() else "not-needed"
     notify_log("INFO", f"Connecting to Teacher LLM gateway at: {effective_url} (Model: {teacher_model})")
     notify_log("INFO", f"Enterprise PII Redaction: {'ENABLED (' + pii_mode + ')' if redact_pii else 'DISABLED'}")
-    notify_log("INFO", f"Target Output File: data/{output_file.name}")
+    notify_log("INFO", f"Target Output File: {output_file}")
     client = OpenAI(base_url=effective_url, api_key=effective_key, timeout=30.0)
 
-    # 0. Pre-Flight Gateway Probe
+    # 0. Pre-Flight Gateway Probe (before touching any existing dataset file)
     notify_log("INFO", f"Probing Teacher LLM gateway responsiveness at {effective_url}...")
     try:
         if "anthropic.com" not in effective_url:
@@ -453,46 +495,72 @@ def run_preparation(docs_dir: Path = RAW_DOCS_DIR,
     except Exception as pe:
         probe_err = str(pe)
         notify_log("DANGER", f"Teacher LLM gateway probe FAILED at {effective_url} (Model: {teacher_model}): {probe_err}")
-        notify_log("WARN", "Data preparation halted early to avoid generating 0 pairs. Please check Teacher Gateway URL and model ID.")
+        notify_log("WARN", "Data preparation halted early to avoid generating 0 pairs. Existing dataset was preserved.")
         notify_log("INFO", "Pro-Tip: You can click 'Snapshot Chunks to Dataset' on the ChromaDB card to fine-tune directly on your indexed chunks without requiring an external Teacher LLM!")
         elapsed = round(time.time() - start_time, 2)
         notify_log("DANGER", f"--- [ABORTED] Teacher LLM unreachable after {elapsed}s | 0 instruction pairs generated ---")
         return 0
 
+    # Write into a temporary staging file and atomically replace output_file only when total_pairs > 0
+    tmp_output_file = output_file.with_name(f"{output_file.name}.tmp")
+    if tmp_output_file.exists():
+        tmp_output_file.unlink()
+
     total_pairs = 0
     pii_files_audit = []
     pii_aggregate_counts = {}
     file_write_lock = threading.Lock()
+    seen_question_hashes: Set[str] = set()
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {
-            executor.submit(
-                process_one_file, f, client, teacher_model, output_file,
-                max_chunks, chunk_size, overlap, redact_pii, pii_mode, file_write_lock
-            ): f for f in all_files
-        }
-        for future in as_completed(futures):
-            f_path = futures[future]
-            try:
-                pairs, pii_data, last_err = future.result()
-                total_pairs += pairs
-                dur = pii_data.get("duration_sec", 0.0)
-                chunks_cnt = pii_data.get("chunks", 0)
-                words_cnt = pii_data.get("words", 0)
-                if pairs > 0:
-                    notify_log("SUCCESS", f"{f_path.name} (took {dur}s): extracted {words_cnt} words, {chunks_cnt} chunks → generated {pairs} pairs (running total: {total_pairs})")
-                elif last_err:
-                    notify_log("DANGER", f"{f_path.name} (took {dur}s): extracted {words_cnt} words, {chunks_cnt} chunks → 0 pairs generated | Teacher Error: {last_err}")
-                else:
-                    notify_log("WARN", f"{f_path.name} (took {dur}s): 0 pairs generated (empty document text or no chunks created)")
-                if pii_data and pii_data.get("counts"):
-                    pii_files_audit.append(pii_data)
-                    for k, v in pii_data["counts"].items():
-                        pii_aggregate_counts[k] = pii_aggregate_counts.get(k, 0) + v
-            except Exception as fe:
-                notify_log("DANGER", f"{f_path.name} worker error: {fe}")
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                executor.submit(
+                    process_one_file,
+                    f,
+                    client,
+                    teacher_model,
+                    tmp_output_file,
+                    max_chunks,
+                    chunk_size,
+                    overlap,
+                    redact_pii,
+                    pii_mode,
+                    file_write_lock,
+                    seen_question_hashes,
+                ): f
+                for f in all_files
+            }
+            for future in as_completed(futures):
+                f_path = futures[future]
+                try:
+                    pairs, pii_data, last_err = future.result()
+                    total_pairs += pairs
+                    dur = pii_data.get("duration_sec", 0.0)
+                    chunks_cnt = pii_data.get("chunks", 0)
+                    words_cnt = pii_data.get("words", 0)
+                    if pairs > 0:
+                        notify_log("SUCCESS", f"{f_path.name} (took {dur}s): extracted {words_cnt} words, {chunks_cnt} chunks -> generated {pairs} pairs (running total: {total_pairs})")
+                    elif last_err:
+                        notify_log("DANGER", f"{f_path.name} (took {dur}s): extracted {words_cnt} words, {chunks_cnt} chunks -> 0 pairs generated | Teacher Error: {last_err}")
+                    else:
+                        notify_log("WARN", f"{f_path.name} (took {dur}s): 0 pairs generated (empty document text or no chunks created)")
+                    if pii_data and pii_data.get("counts"):
+                        pii_files_audit.append(pii_data)
+                        for k, v in pii_data["counts"].items():
+                            pii_aggregate_counts[k] = pii_aggregate_counts.get(k, 0) + v
+                except Exception as fe:
+                    notify_log("DANGER", f"{f_path.name} worker error: {fe}")
 
-    # 1. Save and upload PII audit summary
+        if total_pairs > 0 and tmp_output_file.exists():
+            os.replace(tmp_output_file, output_file)
+        else:
+            tmp_output_file.unlink(missing_ok=True)
+    except Exception:
+        tmp_output_file.unlink(missing_ok=True)
+        raise
+
+    # 1. Save and upload PII audit summary (contains masked previews only, never raw PII)
     pii_audit_file = DATA_DIR / "pii_audit_latest.json"
     pii_summary = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -511,7 +579,7 @@ def run_preparation(docs_dir: Path = RAW_DOCS_DIR,
         logger.warning("Failed to record PII audit: %s", ex)
 
     # 2. Upload generated active JSONL to MinIO/S3 datasets bucket
-    if output_file.exists():
+    if total_pairs > 0 and output_file.exists():
         try:
             from doctune.services.storage_service import storage_service
             storage_service.upload_file(output_file, storage_service.bucket_datasets, output_file.name)
@@ -519,7 +587,7 @@ def run_preparation(docs_dir: Path = RAW_DOCS_DIR,
         except Exception as e:
             notify_log("WARN", f"[STORAGE NOTICE] Dataset upload to S3 skipped or failed: {e}")
 
-    # 3. Auto-save immutable snapshot with format YYYY-Mon-DD-HHMMSS_<slug>.jsonl
+    # 3. Auto-save immutable snapshot
     elapsed = round(time.time() - start_time, 2)
     avg_per_doc = round(elapsed / len(all_files), 2) if all_files else 0.0
     throughput = round(len(all_files) / elapsed, 2) if elapsed > 0 else 0.0
@@ -546,8 +614,8 @@ def run_preparation(docs_dir: Path = RAW_DOCS_DIR,
         except Exception as snap_ex:
             notify_log("WARN", f"[AUTO-SNAPSHOT NOTICE] Automatic snapshot creation skipped: {snap_ex}")
 
-    # Mirror to DEFAULT_JSONL if custom name was used, so existing loaders remain compatible
-    if output_file != DEFAULT_JSONL and output_file.exists():
+    # Mirror to DEFAULT_JSONL if custom name was used and pairs were generated
+    if total_pairs > 0 and output_file != DEFAULT_JSONL and output_file.exists():
         try:
             import shutil
             shutil.copy2(output_file, DEFAULT_JSONL)
@@ -556,7 +624,7 @@ def run_preparation(docs_dir: Path = RAW_DOCS_DIR,
 
     notify_log("INFO", "============================================================")
     notify_log("INFO", f"INGESTION SUMMARY | Total Duration: {elapsed}s | Documents: {len(all_files)} | Avg: {avg_per_doc}s/doc | Speed: {throughput} docs/s")
-    notify_log("INFO", f"Target Working File: data/{output_file.name} ({total_pairs} pairs, {round(output_file.stat().st_size / 1024, 1) if output_file.exists() else 0} KB)")
+    notify_log("INFO", f"Target Working File: {output_file} ({total_pairs} pairs, {round(output_file.stat().st_size / 1024, 1) if output_file.exists() else 0} KB)")
     if auto_snap_info:
         notify_log("SUCCESS", f"[AUTO-SNAPSHOT] Created immutable snapshot: {auto_snap_info['filename']} | MinIO Key: {auto_snap_info.get('s3_key', '-')}")
         notify_log("INFO", "Next Step: Head to Training Studio to fine-tune your model on this snapshot!")
@@ -574,7 +642,7 @@ def main():
     parser.add_argument("--output-jsonl", type=Path, default=DEFAULT_JSONL)
     parser.add_argument("--teacher-url", type=str, default=DEFAULT_TEACHER_BASE_URL)
     parser.add_argument("--teacher-model", type=str, default=DEFAULT_TEACHER_MODEL)
-    parser.add_argument("--teacher-api-key", type=str, default=DEFAULT_TEACHER_API_KEY)
+    parser.add_argument("--teacher-api-key", type=str, default=None, help="Teacher API key (defaults to TEACHER_API_KEY env var)")
     parser.add_argument("--max-chunks", type=int, default=DEFAULT_MAX_CHUNKS)
     parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     parser.add_argument("--overlap", type=int, default=DEFAULT_CHUNK_OVERLAP)
@@ -582,15 +650,16 @@ def main():
     parser.add_argument("--redact-pii", action="store_true", default=True, help="Enable PII redaction")
     parser.add_argument("--no-redact-pii", dest="redact_pii", action="store_false", help="Disable PII redaction")
     parser.add_argument("--pii-mode", type=str, default="placeholder", help="PII mode: placeholder, mask, synthetic_hash, semantic_tag, or custom:<filler>")
-    parser.add_argument("--dataset-name", type=str, default="private_docs", help="Custom name for dataset")
+    parser.add_argument("--dataset-name", type=str, default=None, help="Optional custom dataset name (overrides --output-jsonl)")
 
     args = parser.parse_args()
+    effective_api_key = args.teacher_api_key or os.environ.get("TEACHER_API_KEY") or DEFAULT_TEACHER_API_KEY
     run_preparation(
         docs_dir=args.docs_dir,
         output_file=args.output_jsonl,
         teacher_url=args.teacher_url,
         teacher_model=args.teacher_model,
-        teacher_api_key=args.teacher_api_key,
+        teacher_api_key=effective_api_key,
         max_chunks=args.max_chunks,
         chunk_size=args.chunk_size,
         overlap=args.overlap,

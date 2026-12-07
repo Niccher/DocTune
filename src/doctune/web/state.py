@@ -6,6 +6,8 @@ Provides WebSocket broadcasting, real-time log streaming, and dynamic
 job querying across Celery workers without single-process concurrency gating.
 """
 
+import os
+import json
 import time
 import asyncio
 import logging
@@ -16,9 +18,36 @@ from typing import Optional, Dict, Any, List, Set
 from fastapi import WebSocket
 
 from doctune.db.session import SessionLocal, HAS_SQLALCHEMY
-from doctune.db.models import Job, Run, MetricPoint, now_utc
+from doctune.db.models import Job, Run, MetricPoint
 
 logger = logging.getLogger("doctune.state")
+
+MAX_LOSS_HISTORY = 2000
+REDIS_LOSS_HISTORY_KEY = "doctune:state:loss_history"
+
+_redis_client = None
+
+
+def _get_redis_client():
+    """Return a lazily initialized shared Redis client when REDIS_URL is set."""
+    global _redis_client
+    redis_url = os.getenv("REDIS_URL")
+    if not redis_url:
+        return None
+    if _redis_client is not None:
+        return _redis_client
+    try:
+        import redis
+        _redis_client = redis.Redis.from_url(
+            redis_url,
+            decode_responses=True,
+            socket_connect_timeout=1.5,
+            socket_timeout=1.5,
+        )
+        return _redis_client
+    except Exception as ex:
+        logger.debug("Redis unavailable for state persistence: %s", ex)
+        return None
 
 
 class JobType(str, Enum):
@@ -107,28 +136,25 @@ class AppState:
 
         if HAS_SQLALCHEMY and SessionLocal:
             try:
-                db = SessionLocal()
-                active = db.query(Job).filter(Job.status.in_(["RUNNING", "ASSIGNED"])).order_by(Job.started_at.desc()).first()
-                if active:
-                    start_ts = active.started_at.timestamp() if active.started_at else active.queued_at.timestamp()
-                    # Resolve JobType enum
-                    try:
-                        j_type = JobType(active.type)
-                    except Exception:
-                        j_type = JobType.TRAINING_QLORA
+                with SessionLocal() as db:
+                    active = db.query(Job).filter(Job.status.in_(["RUNNING", "ASSIGNED"])).order_by(Job.started_at.desc()).first()
+                    if active:
+                        start_ts = active.started_at.timestamp() if active.started_at else active.queued_at.timestamp()
+                        # Resolve JobType enum
+                        try:
+                            j_type = JobType(active.type)
+                        except Exception:
+                            j_type = JobType.TRAINING_QLORA
 
-                    job_info = JobInfo(
-                        job_id=active.id,
-                        job_type=j_type,
-                        status=JobStatus.RUNNING,
-                        start_time=start_ts,
-                        metadata=active.spec_json or {},
-                    )
-                    db.close()
-                    return job_info
-                db.close()
-            except Exception:
-                pass
+                        return JobInfo(
+                            job_id=active.id,
+                            job_type=j_type,
+                            status=JobStatus.RUNNING,
+                            start_time=start_ts,
+                            metadata=active.spec_json or {},
+                        )
+            except Exception as ex:
+                logger.debug("Failed querying active_job from DB: %s", ex)
 
         return None
 
@@ -150,6 +176,12 @@ class AppState:
         self._local_job = job
         self.log_buffer.clear()
         self.loss_history.clear()
+        rc = _get_redis_client()
+        if rc is not None:
+            try:
+                rc.delete(REDIS_LOSS_HISTORY_KEY)
+            except Exception as ex:
+                logger.debug("Failed clearing Redis loss history: %s", ex)
         return job
 
     def finish_job(self, status: JobStatus):
@@ -162,15 +194,31 @@ class AppState:
                 self.recent_jobs.pop()
             self._local_job = None
 
+    def _load_loss_history_from_redis(self) -> Optional[List[Dict[str, Any]]]:
+        rc = _get_redis_client()
+        if rc is None:
+            return None
+        try:
+            raw_items = rc.lrange(REDIS_LOSS_HISTORY_KEY, -MAX_LOSS_HISTORY, -1)
+            if not raw_items:
+                return None
+            return [json.loads(item) for item in raw_items]
+        except Exception as ex:
+            logger.debug("Failed reading loss history from Redis: %s", ex)
+            return None
+
     async def connect_ws(self, ws: WebSocket):
         await ws.accept()
         self.ws_clients.add(ws)
+
+        redis_history = self._load_loss_history_from_redis()
+        loss_history = redis_history if redis_history is not None else list(self.loss_history)
 
         init_payload = {
             "type": "init",
             "active_job": self.active_job.to_dict() if self.active_job else None,
             "logs": list(self.log_buffer),
-            "loss_history": self.loss_history,
+            "loss_history": loss_history,
         }
         await ws.send_json(init_payload)
 
@@ -182,7 +230,7 @@ class AppState:
             return
 
         dead_clients = set()
-        for ws in self.ws_clients:
+        for ws in list(self.ws_clients):
             try:
                 await ws.send_json(payload)
             except Exception:
@@ -195,18 +243,57 @@ class AppState:
         self.log_buffer.append(line)
         await self.broadcast_ws({"type": "log", "line": line})
 
+    async def add_loss_point(
+        self,
+        step: int,
+        loss: float | None = None,
+        epoch: float = 0.0,
+        eval_loss: float | None = None,
+        tokens_per_sec: float | None = None,
+        vram_gb: float | None = None,
+    ) -> Dict[str, Any]:
+        """Append a bounded telemetry metric point, persist to Redis if available, and broadcast over WS."""
+        point: Dict[str, Any] = {
+            "step": int(step),
+            "loss": round(float(loss), 4) if loss is not None else None,
+            "epoch": round(float(epoch), 4),
+        }
+        if eval_loss is not None:
+            point["eval_loss"] = round(float(eval_loss), 4)
+        if tokens_per_sec is not None:
+            point["tokens_per_sec"] = round(float(tokens_per_sec), 2)
+        if vram_gb is not None:
+            point["vram_gb"] = round(float(vram_gb), 2)
+
+        self.loss_history.append(point)
+        if len(self.loss_history) > MAX_LOSS_HISTORY:
+            del self.loss_history[:-MAX_LOSS_HISTORY]
+
+        rc = _get_redis_client()
+        if rc is not None:
+            try:
+                pipe = rc.pipeline()
+                pipe.rpush(REDIS_LOSS_HISTORY_KEY, json.dumps(point))
+                pipe.ltrim(REDIS_LOSS_HISTORY_KEY, -MAX_LOSS_HISTORY, -1)
+                pipe.expire(REDIS_LOSS_HISTORY_KEY, 86400)
+                pipe.execute()
+            except Exception as ex:
+                logger.debug("Failed persisting loss point to Redis: %s", ex)
+
+        await self.broadcast_ws({"type": "metric", "data": point})
+        return point
+
     def rehydrate_from_db(self):
-        """Rehydrate state on system startup and reconcile orphaned tasks."""
+        """Rehydrate state on system startup and reconcile stale orphaned tasks."""
         if not HAS_SQLALCHEMY or not SessionLocal:
             return
 
         try:
             from doctune.services.queue_manager import queue_manager
-            # Reconcile any orphan jobs from earlier worker crashes
-            queue_manager.reconcile_orphan_jobs(timeout_sec=0)
+            # Use a safe timeout so web restarts never kill healthy running Celery jobs
+            queue_manager.reconcile_orphan_jobs(timeout_sec=300)
 
-            db = SessionLocal()
-            try:
+            with SessionLocal() as db:
                 runs = db.query(Run).order_by(Run.created_at.desc()).limit(20).all()
                 rehydrated = []
                 for r in runs:
@@ -233,20 +320,27 @@ class AppState:
                     })
                 self.recent_jobs = rehydrated
 
-                latest_training = db.query(Run).filter(
-                    Run.job_type.in_(["TRAINING", "TRAINING_QLORA", "TRAINING_LORA", "TRAINING_FFT"])
-                ).order_by(Run.created_at.desc()).first()
+                redis_history = self._load_loss_history_from_redis()
+                if redis_history:
+                    self.loss_history = redis_history[-MAX_LOSS_HISTORY:]
+                else:
+                    latest_training = db.query(Run).filter(
+                        Run.job_type.in_(["TRAINING", "TRAINING_QLORA", "TRAINING_LORA", "TRAINING_FFT"])
+                    ).order_by(Run.created_at.desc()).first()
 
-                if latest_training:
-                    metrics = db.query(MetricPoint).filter(
-                        MetricPoint.run_id == latest_training.id
-                    ).order_by(MetricPoint.step.asc()).all()
-                    self.loss_history = [
-                        {"step": m.step, "loss": round(m.loss, 4), "epoch": round(m.epoch or 0.0, 4)}
-                        for m in metrics
-                    ]
-            finally:
-                db.close()
+                    if latest_training:
+                        metrics = db.query(MetricPoint).filter(
+                            MetricPoint.run_id == latest_training.id
+                        ).order_by(MetricPoint.step.asc()).all()
+                        self.loss_history = [
+                            {
+                                "step": m.step,
+                                "loss": round(m.loss, 4) if m.loss is not None else None,
+                                "epoch": round(m.epoch or 0.0, 4),
+                                **({"eval_loss": round(m.eval_loss, 4)} if m.eval_loss is not None else {}),
+                            }
+                            for m in metrics[-MAX_LOSS_HISTORY:]
+                        ]
         except Exception as ex:
             logger.debug("State rehydration exception: %s", ex)
 

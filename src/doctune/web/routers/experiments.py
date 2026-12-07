@@ -290,14 +290,13 @@ async def compare_runs_api(request: Request, run_ids: str = Query("", descriptio
     }
 
 
-@router.get("/api/v1/experiments/rag-benchmark", response_class=JSONResponse)
 @router.post("/api/v1/experiments/rag-benchmark", response_class=JSONResponse)
 async def trigger_rag_benchmark_api(request: Request, _role=Depends(require_project_role("operator"))):
     """Run empirical 4-way RAG vs Fine-Tuning benchmark on enterprise documents and save to database."""
+    import asyncio
     from doctune.pipeline.rag_benchmark import run_rag_benchmark
-    import uuid
     project_id = get_project_id(request) if request else "proj_default"
-    res = run_rag_benchmark()
+    res = await asyncio.to_thread(run_rag_benchmark)
 
     # Persist benchmark execution in database
     if SessionLocal and res.get("status") == "success":

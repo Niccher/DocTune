@@ -6,10 +6,9 @@ all training, evaluation, and inference pipelines.
 Supports isolated per-run artifact trees under ARTIFACTS_ROOT.
 """
 
-import os
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Union
+from typing import Any, Dict, Optional, Union, get_args, get_origin
 
 try:
     import torch
@@ -27,7 +26,7 @@ except ImportError:
 # ============================================================
 from doctune.core.paths import (
     ARTIFACTS_ROOT,
-    CONFIG_DIR,
+    CONFIG_DIR,  # noqa: F401
     CONFIG_FILE,
     DATA_DIR,
     DEFAULT_JSONL,
@@ -35,7 +34,7 @@ from doctune.core.paths import (
     OUTPUT_LORA_DIR,
     OUTPUT_MERGED_DIR,
     OUTPUT_QLORA_DIR,
-    PROJECT_ROOT,
+    PROJECT_ROOT,  # noqa: F401
     RAW_DOCS_DIR,
 )
 
@@ -138,6 +137,20 @@ class Config:
                 d[k] = list(v)
         return d
 
+    @staticmethod
+    def _parse_bool(value: Any) -> bool:
+        """Parse booleans safely, including string representations like 'false'/'0'/'no'."""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in ("false", "0", "no", "off", "n", ""):
+                return False
+            if norm in ("true", "1", "yes", "on", "y"):
+                return True
+            raise ValueError(f"Cannot parse boolean string: {value!r}")
+        return bool(value)
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Config":
         """Instantiate Config from dictionary with type conversions."""
@@ -149,12 +162,21 @@ class Config:
                 kwargs[k] = tuple(v)
             elif hasattr(cls, k):
                 field_type = cls.__annotations__.get(k)
-                if field_type is int and v is not None:
+                # Unwrap Optional[T] / Union[T, None]
+                origin = get_origin(field_type)
+                if origin is Union:
+                    non_none = [a for a in get_args(field_type) if a is not type(None)]
+                    if len(non_none) == 1:
+                        field_type = non_none[0]
+
+                if v is None:
+                    kwargs[k] = None
+                elif field_type is bool:
+                    kwargs[k] = cls._parse_bool(v)
+                elif field_type is int:
                     kwargs[k] = int(v)
-                elif field_type is float and v is not None:
+                elif field_type is float:
                     kwargs[k] = float(v)
-                elif field_type is bool and v is not None:
-                    kwargs[k] = bool(v)
                 else:
                     kwargs[k] = v
         return cls(**kwargs)
@@ -212,6 +234,7 @@ def get_tokenizer(model_id: str):
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
         tokenizer.pad_token_id = tokenizer.eos_token_id
+    tokenizer.padding_side = "right"
     return tokenizer
 
 

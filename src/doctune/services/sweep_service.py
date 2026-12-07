@@ -11,10 +11,9 @@ import itertools
 import logging
 from pathlib import Path
 from typing import List, Dict, Any, Optional
-from datetime import datetime, timezone
 
-from doctune.pipeline.common import PROJECT_ROOT, Config, get_run_artifacts_dir
-from doctune.web.state import state, JobType
+from doctune.pipeline.common import Config, get_run_artifacts_dir
+from doctune.web.state import state
 from doctune.services.queue_manager import queue_manager
 
 logger = logging.getLogger("doctune.sweeps")
@@ -52,6 +51,7 @@ class SweepService:
             trial_id = f"{sweep_id}_trial_{idx:02d}_r{rank}_lr{lr}"
             alpha = rank * 2
 
+            trial_dir = get_run_artifacts_dir(trial_id)
             cfg = Config(
                 model_id=model_id,
                 num_train_epochs=ep,
@@ -62,10 +62,11 @@ class SweepService:
                 learning_rate_lora=lr,
                 max_seq_length=max_seq_length,
             )
+            cfg.run_id = trial_id
+            cfg.output_dir = trial_dir
             if dataset_path:
                 cfg.dataset_path = Path(dataset_path)
 
-            trial_dir = get_run_artifacts_dir(trial_id)
             run_cfg_path = trial_dir / "config.json"
             with open(run_cfg_path, "w", encoding="utf-8") as f:
                 json.dump(cfg.to_dict(), f, indent=2)
@@ -75,30 +76,30 @@ class SweepService:
                 from doctune.db.session import SessionLocal
                 from doctune.db.models import Run
                 if SessionLocal:
-                    db = SessionLocal()
-                    new_run = Run(
-                        id=trial_id,
-                        job_type=f"TRAINING_{method.upper()}",
-                        model_id=model_id,
-                        method=method.upper(),
-                        dataset_path=str(cfg.dataset_path),
-                        epochs=ep,
-                        batch_size=batch_size,
-                        learning_rate=lr,
-                        status="QUEUED",
-                        config_json={**cfg.to_dict(), "sweep_id": sweep_id, "trial_index": idx},
-                        mode="subprocess",
-                    )
-                    db.add(new_run)
-                    db.commit()
-                    db.close()
-            except Exception:
-                pass
+                    with SessionLocal() as db:
+                        new_run = Run(
+                            id=trial_id,
+                            job_type=f"TRAINING_{method.upper()}",
+                            model_id=model_id,
+                            method=method.upper(),
+                            dataset_path=str(cfg.dataset_path),
+                            epochs=ep,
+                            batch_size=batch_size,
+                            learning_rate=lr,
+                            status="QUEUED",
+                            config_json={**cfg.to_dict(), "sweep_id": sweep_id, "trial_index": idx},
+                            mode="subprocess",
+                        )
+                        db.add(new_run)
+                        db.commit()
+            except Exception as ex:
+                logger.warning("Failed recording sweep trial %s in DB: %s", trial_id, ex)
 
             job_spec = {
                 "run_id": trial_id,
                 "sweep_id": sweep_id,
                 "trial_index": idx,
+                "job_type": f"TRAINING_{method.upper()}",
                 "method": method,
                 "model_id": model_id,
                 "config": cfg.to_dict(),

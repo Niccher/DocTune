@@ -6,6 +6,7 @@ Hugging Face token validation, directory checks, and webhook alerts.
 """
 
 import os
+import copy
 import json
 import logging
 import socket
@@ -109,7 +110,7 @@ FACTORY_DEFAULTS: Dict[str, Any] = {
         "enabled": True,
         "allow_registration": True,
         "session_expire_hours": 168,
-        "secret_key": "doctune-default-secure-secret-key-change-in-production",
+        "secret_key": "",
     },
 }
 
@@ -166,32 +167,32 @@ class ConfigService:
         """Read and return current settings from PostgreSQL with disk/defaults fallback."""
         db_settings = _load_settings_from_db()
         if db_settings:
-            merged = FACTORY_DEFAULTS.copy()
+            merged = copy.deepcopy(FACTORY_DEFAULTS)
             for key, val in db_settings.items():
                 if isinstance(val, dict) and key in merged and isinstance(merged[key], dict):
-                    merged[key] = {**merged[key], **val}
+                    merged[key] = {**merged[key], **copy.deepcopy(val)}
                 else:
-                    merged[key] = val
+                    merged[key] = copy.deepcopy(val)
             return merged
 
         if not self.config_file.exists():
             self.reset_to_defaults()
-            return FACTORY_DEFAULTS.copy()
+            return copy.deepcopy(FACTORY_DEFAULTS)
 
         try:
             with open(self.config_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            merged = FACTORY_DEFAULTS.copy()
+            merged = copy.deepcopy(FACTORY_DEFAULTS)
             for key, val in data.items():
                 if isinstance(val, dict) and key in merged and isinstance(merged[key], dict):
-                    merged[key] = {**merged[key], **val}
+                    merged[key] = {**merged[key], **copy.deepcopy(val)}
                 else:
-                    merged[key] = val
+                    merged[key] = copy.deepcopy(val)
             _save_settings_to_db(merged)
             return merged
         except Exception as e:
             logger.error("Error reading config file %s: %s", self.config_file, e)
-            return FACTORY_DEFAULTS.copy()
+            return copy.deepcopy(FACTORY_DEFAULTS)
 
     def save_settings(self, new_settings: Dict[str, Any]) -> Tuple[bool, str, Dict[str, Any]]:
         """Validate and write updated settings to disk atomically."""
@@ -298,11 +299,115 @@ class ConfigService:
 
     def reset_to_defaults(self) -> Dict[str, Any]:
         """Reset settings back to factory defaults in DB and disk."""
+        defaults = copy.deepcopy(FACTORY_DEFAULTS)
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         with open(self.config_file, "w", encoding="utf-8") as f:
-            json.dump(FACTORY_DEFAULTS, f, indent=2)
-        _save_settings_to_db(FACTORY_DEFAULTS)
-        return FACTORY_DEFAULTS.copy()
+            json.dump(defaults, f, indent=2)
+        _save_settings_to_db(defaults)
+        return copy.deepcopy(FACTORY_DEFAULTS)
+
+    @staticmethod
+    def redact_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
+        """Return a deep copy of settings with sensitive credential fields redacted."""
+        redacted = copy.deepcopy(settings)
+        secret_paths = [
+            ("auth", "secret_key"),
+            ("huggingface", "token"),
+            ("data_prep", "qa_generator", "api_key"),
+            ("integrations", "wandb", "api_key"),
+        ]
+        for path in secret_paths:
+            node = redacted
+            for key in path[:-1]:
+                if isinstance(node, dict) and key in node:
+                    node = node[key]
+                else:
+                    node = None
+                    break
+            if isinstance(node, dict) and path[-1] in node and node[path[-1]]:
+                node[path[-1]] = "***REDACTED***"
+        return redacted
+
+    def save_provider_credential(
+        self,
+        project_id: str,
+        provider: str,
+        plaintext_key: str,
+        db=None,
+    ) -> bool:
+        """Encrypt and persist a third-party provider API key in provider_credentials."""
+        from doctune.db.session import SessionLocal, HAS_SQLALCHEMY
+        from doctune.db.models import ProviderCredential, now_utc
+        from doctune.services.auth_service import auth_service
+        import secrets
+
+        if not HAS_SQLALCHEMY or (db is None and not SessionLocal):
+            return False
+
+        ciphertext = auth_service.encrypt_credential(plaintext_key)
+        provider_clean = provider.strip().lower()
+        close_session = False
+        if db is None:
+            db = SessionLocal()
+            close_session = True
+        try:
+            existing = db.query(ProviderCredential).filter(
+                ProviderCredential.project_id == project_id,
+                ProviderCredential.provider == provider_clean,
+            ).first()
+            if existing:
+                existing.key_ciphertext = ciphertext
+                existing.updated_at = now_utc()
+            else:
+                db.add(ProviderCredential(
+                    id=f"cred_{secrets.token_hex(8)}",
+                    project_id=project_id,
+                    provider=provider_clean,
+                    key_ciphertext=ciphertext,
+                ))
+            db.commit()
+            return True
+        except Exception as ex:
+            logger.error("Failed saving provider credential '%s': %s", provider_clean, ex)
+            db.rollback()
+            return False
+        finally:
+            if close_session and db:
+                db.close()
+
+    def get_provider_credential(
+        self,
+        project_id: str,
+        provider: str,
+        db=None,
+    ) -> Optional[str]:
+        """Retrieve and decrypt a third-party provider API key from provider_credentials."""
+        from doctune.db.session import SessionLocal, HAS_SQLALCHEMY
+        from doctune.db.models import ProviderCredential
+        from doctune.services.auth_service import auth_service
+
+        if not HAS_SQLALCHEMY or (db is None and not SessionLocal):
+            return None
+
+        provider_clean = provider.strip().lower()
+        close_session = False
+        if db is None:
+            db = SessionLocal()
+            close_session = True
+        try:
+            rec = db.query(ProviderCredential).filter(
+                ProviderCredential.project_id == project_id,
+                ProviderCredential.provider == provider_clean,
+            ).first()
+            if not rec or not rec.key_ciphertext:
+                return None
+            return auth_service.decrypt_credential(rec.key_ciphertext)
+        except Exception as ex:
+            logger.error("Failed reading provider credential '%s': %s", provider_clean, ex)
+            return None
+        finally:
+            if close_session and db:
+                db.close()
 
     def get_app_name(self) -> str:
         """Return the current configured application name."""
@@ -316,12 +421,12 @@ class ConfigService:
 
     def get_compute_resources(self) -> Dict[str, Any]:
         """Return active compute resource constraints."""
-        return self.get_settings().get("compute_resources", FACTORY_DEFAULTS["compute_resources"])
+        return copy.deepcopy(self.get_settings().get("compute_resources", FACTORY_DEFAULTS["compute_resources"]))
 
     def get_auth_config(self) -> Dict[str, Any]:
         """Return authentication and access control configuration."""
         settings = self.get_settings()
-        auth_cfg = dict(FACTORY_DEFAULTS.get("auth", {}))
+        auth_cfg = copy.deepcopy(FACTORY_DEFAULTS.get("auth", {}))
         auth_cfg.update(settings.get("auth", {}))
         env_auth = os.environ.get("AUTH_ENABLED")
         if env_auth is not None:

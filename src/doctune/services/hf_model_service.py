@@ -7,7 +7,6 @@ and one-click base model configuration.
 """
 
 import os
-import json
 import logging
 from pathlib import Path
 from typing import List, Dict, Any, Optional
@@ -295,15 +294,19 @@ class HFModelService:
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
-        url = (
-            f"https://huggingface.co/api/models?"
-            f"search={clean_query}&filter=text-generation&sort=downloads&direction=-1&limit={limit}"
-        )
+        url = "https://huggingface.co/api/models"
+        params = {
+            "search": clean_query,
+            "filter": "text-generation",
+            "sort": "downloads",
+            "direction": "-1",
+            "limit": limit,
+        }
 
         results = []
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.get(url, headers=headers)
+                resp = await client.get(url, params=params, headers=headers)
                 if resp.status_code == 200:
                     for item in resp.json():
                         m_id = item.get("id", "")
@@ -424,22 +427,43 @@ class HFModelService:
                         "error": "Authentication required. Please configure your HF_TOKEN in Admin Settings.",
                     }
                     return
+                elif r.status_code >= 400:
+                    _download_tasks[clean_id] = {
+                        "status": "FAILED",
+                        "progress": 0,
+                        "error": f"Failed to fetch model config (HTTP {r.status_code}).",
+                    }
+                    return
 
             # Attempt full download using huggingface_hub / transformers if available
+            download_succeeded = False
+            last_error: Optional[str] = None
             try:
                 from huggingface_hub import snapshot_download
                 snapshot_download(repo_id=clean_id, token=token)
                 _download_tasks[clean_id] = {"status": "DOWNLOADING", "progress": 90, "message": "Snapshot cached"}
-            except Exception:
+                download_succeeded = True
+            except Exception as snap_err:
+                last_error = str(snap_err)
+                logger.warning("snapshot_download failed for %s (%s); trying tokenizer fallback", clean_id, snap_err)
                 try:
                     from transformers import AutoTokenizer
-                    tok = AutoTokenizer.from_pretrained(clean_id, token=token, trust_remote_code=True)
+                    tok = AutoTokenizer.from_pretrained(clean_id, token=token, trust_remote_code=False)
                     tok.save_pretrained(str(dest_folder))
                     _download_tasks[clean_id] = {"status": "DOWNLOADING", "progress": 85, "message": "Tokenizer cached"}
-                except Exception:
-                    pass
+                    download_succeeded = True
+                except Exception as tok_err:
+                    last_error = str(tok_err)
+                    logger.error("Fallback tokenizer download failed for %s: %s", clean_id, tok_err)
 
-            _download_tasks[clean_id] = {"status": "COMPLETED", "progress": 100, "message": "Model metadata & weights ready"}
+            if download_succeeded:
+                _download_tasks[clean_id] = {"status": "COMPLETED", "progress": 100, "message": "Model metadata & weights ready"}
+            else:
+                _download_tasks[clean_id] = {
+                    "status": "FAILED",
+                    "progress": 0,
+                    "error": last_error or "Model download failed.",
+                }
 
         except Exception as e:
             logger.error("Download failed for %s: %s", clean_id, e)

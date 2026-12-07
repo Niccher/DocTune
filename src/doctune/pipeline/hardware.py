@@ -6,10 +6,10 @@ Gracefully adapts across NVIDIA CUDA (Ampere+, Turing, Pascal), Apple Silicon (M
 and CPU without crashing on missing bitsandbytes or non-bfloat16 architectures.
 """
 
-import os
 import logging
-from dataclasses import dataclass, asdict
-from typing import Dict, Any, Optional
+import os
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger("doctune.hardware")
 
@@ -115,7 +115,7 @@ def detect_hardware() -> HardwareProfile:
         # Test bitsandbytes 4-bit / 8-bit compatibility
         bnb_ok = False
         try:
-            import bitsandbytes as bnb
+            import bitsandbytes  # noqa: F401
             bnb_ok = True
         except Exception:
             bnb_ok = False
@@ -124,7 +124,7 @@ def detect_hardware() -> HardwareProfile:
         flash_attn_ok = False
         if major >= 8:
             try:
-                import flash_attn
+                import flash_attn  # noqa: F401
                 flash_attn_ok = True
             except ImportError:
                 flash_attn_ok = False
@@ -152,7 +152,7 @@ def detect_hardware() -> HardwareProfile:
         return HardwareProfile(
             device="mps",
             device_name="Apple Silicon (Metal Performance Shaders)",
-            vram_gb=16.0,  # Shared Unified Memory approximation
+            vram_gb=sys_ram if sys_ram > 0 else 16.0,  # Shared Unified Memory
             n_gpus=1,
             compute_capability=None,
             bf16_ok=True,  # MPS supports bfloat16 in PyTorch 2.1+
@@ -200,7 +200,7 @@ def configure_training_hardware(method: str, hw: Optional[HardwareProfile] = Non
     profile = hw or get_hardware_profile()
     is_qlora = method.lower() == "sft-qlora" or method.lower() == "qlora"
 
-    if is_qlora and not profile.bnb_ok and profile.device != "cuda":
+    if is_qlora and (not profile.bnb_ok or profile.device != "cuda"):
         raise RuntimeError(
             f"QLoRA 4-bit quantization requires an NVIDIA GPU with bitsandbytes. "
             f"Detected environment: {profile.device_name} ({profile.device}). "
@@ -230,7 +230,7 @@ def configure_training_hardware(method: str, hw: Optional[HardwareProfile] = Non
     # Attention implementation
     if profile.flash_attn_ok:
         attn_impl = "flash_attention_2"
-    elif hasattr(torch.nn.functional, "scaled_dot_product_attention"):
+    elif torch is not None and hasattr(torch.nn.functional, "scaled_dot_product_attention"):
         attn_impl = "sdpa"
     else:
         attn_impl = "eager"
