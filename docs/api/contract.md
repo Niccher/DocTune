@@ -379,7 +379,7 @@ Returns health, storage metrics, and indexed chunk counts for a project's vector
     "project_id": "default",
     "collection": "doctune_default",
     "total_chunks": 482,
-    "persist_directory": "/app/data/vectorstore",
+    "persist_directory": "/app/var/vectorstore",
     "storage_bytes": 1428576,
     "embedding_model": "BAAI/bge-small-en-v1.5"
   }

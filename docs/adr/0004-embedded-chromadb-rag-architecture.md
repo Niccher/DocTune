@@ -19,4 +19,4 @@ DocTune Studio requires a Retrieval-Augmented Generation (RAG) subsystem to benc
 
 ## Decision Outcome
 **Option 2: Embedded In-Process ChromaDB**.
-ChromaDB's persistent client runs directly in-process within the FastAPI web application and Celery background workers. Vector indices and SQLite metadata persist under `./data/vectorstore/`, sharing existing volume mounts without requiring extra ports, Docker network configurations, or background daemon processes. Hybrid search is achieved via Reciprocal Rank Fusion ($k=60$) combining dense cosine similarity (`BAAI/bge-small-en-v1.5`) and BM25 token scoring.
+ChromaDB's persistent client runs directly in-process within the FastAPI web application and Celery background workers. Vector indices and SQLite metadata persist under `./var/vectorstore/`, sharing existing volume mounts without requiring extra ports, Docker network configurations, or background daemon processes. Hybrid search is achieved via Reciprocal Rank Fusion ($k=60$) combining dense cosine similarity (`BAAI/bge-small-en-v1.5`) and BM25 token scoring.

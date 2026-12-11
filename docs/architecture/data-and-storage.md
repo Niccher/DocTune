@@ -1,88 +1,198 @@
 # Data Architecture & Storage Design
 
-DocTune Studio divides storage into **Structured Relational Metadata (PostgreSQL)** and **High-Volume Binary Object Storage (MinIO S3)**.
+DocTune Studio divides storage into **Structured Relational Metadata (PostgreSQL 16 / SQLite fallback)**, **High-Volume Binary Object Storage (MinIO S3)**, and an **Embedded Vector Store (ChromaDB in `./var/vectorstore/`)**.
 
 ---
 
-## 1. PostgreSQL Relational Entity Relationship Diagram (ERD)
+## 1. Relational Entity Relationship Diagram (ERD)
+
+Derived directly from [`src/doctune/db/models.py`](../../src/doctune/db/models.py):
 
 ```mermaid
 erDiagram
+    USERS ||--o{ SESSIONS : authenticates
+    USERS ||--o{ PROJECT_MEMBERS : belongs_to
+    PROJECTS ||--o{ PROJECT_MEMBERS : has
+    PROJECTS ||--o{ API_KEYS : scopes
+    PROJECTS ||--o{ PROVIDER_CREDENTIALS : encrypts
+    PROJECTS ||--o{ JOBS : queues
+    PROJECTS ||--o{ RUNS : scopes
+    PROJECTS ||--o{ DATASETS : owns
+    DATASETS ||--o{ DATASET_VERSIONS : snapshots
     RUNS ||--o{ METRIC_POINTS : logs
     RUNS ||--o{ CHECKPOINTS : produces
-    DATASET_VERSIONS ||--o{ RUNS : trains
+    CHECKPOINTS ||--o{ EVAL_BENCHMARKS : evaluated_by
+    CHECKPOINTS ||--o{ PLAYGROUND_LOGS : tested_in
+    UPLOADED_DOCUMENTS ||--o{ DATASET_SAMPLES : generates
 
-    RUNS {
-        string id PK "Unique UUID / Timestamp"
-        string job_type "TRAINING_QLORA / TRAINING_LORA / DATA_PREP"
-        string method "qlora / lora / fft"
-        string model_id "Base Model ID e.g. Llama-3-8B"
-        string status "PENDING / RUNNING / QUEUED / COMPLETED / FAILED / ABORTED"
-        string dataset_version "Version tag e.g. v1"
-        string dataset_hash "SHA-256 fingerprint"
-        json config_json "Hyperparameter snapshot"
-        text error_message "Traceback on failure"
+    USERS {
+        int id PK
+        string email UK
+        string username UK
+        string hashed_password
+        string role "admin / operator / viewer"
+        bool is_active
         datetime created_at
-        datetime started_at
-        datetime completed_at
     }
 
-    DATASET_VERSIONS {
-        string id PK "Version ID e.g. ds_v1_1794070_hash8"
-        string version_tag "User or auto tag e.g. v1"
-        string file_path "Absolute path to snapshot JSONL"
-        string file_hash "Full SHA-256 content checksum"
-        int size_bytes "Snapshot file size"
-        int sample_count "Validated sample count"
-        text description "Snapshot notes"
+    PROJECTS {
+        string id PK "e.g. proj_default"
+        string name
+        string slug UK
+        bigint storage_quota_bytes
+        int created_by FK
+        datetime created_at
+    }
+
+    PROJECT_MEMBERS {
+        int id PK
+        string project_id FK
+        int user_id FK
+        string role "admin / operator / viewer"
+    }
+
+    SESSIONS {
+        string id PK "sess_..."
+        string token_hash UK "SHA-256"
+        int user_id FK
+        datetime expires_at
+        datetime revoked_at
+    }
+
+    API_KEYS {
+        string id PK "key_..."
+        string project_id FK
+        int user_id FK
+        string key_hash UK "SHA-256 of dt_live_..."
+        string prefix
+        string role
+        datetime revoked_at
+    }
+
+    PROVIDER_CREDENTIALS {
+        string id PK
+        string project_id FK
+        string provider "openai / anthropic / huggingface"
+        text key_ciphertext "Fernet encrypted"
+    }
+
+    JOBS {
+        string id PK "job_..."
+        string project_id FK
+        string run_id
+        string type "TRAINING / EVAL / DATA_PREP / MERGE / GGUF_EXPORT"
+        string status "QUEUED / ASSIGNED / RUNNING / COMPLETED / FAILED / CANCELLED"
+        string celery_task_id
+        datetime heartbeat_at
+    }
+
+    RUNS {
+        string id PK
+        string project_id FK
+        string job_type "TRAINING_QLORA / TRAINING_LORA / DATA_PREP / MERGE"
+        string method "qlora / lora / fft / dpo"
+        string model_id
+        string status "PENDING / RUNNING / COMPLETED / FAILED / ABORTED"
+        string dataset_version
+        string dataset_hash
+        json config_json
+        json manifest_json
         datetime created_at
     }
 
     METRIC_POINTS {
-        int id PK "Autoincrement"
-        string run_id FK "References runs.id"
-        int step "Training step counter"
-        float epoch "Current epoch progress"
-        float loss "Loss value"
-        float eval_loss "Validation loss"
-        float learning_rate "Current LR"
-        datetime created_at
+        int id PK
+        string run_id FK
+        int step
+        float epoch
+        float loss
+        float eval_loss
+        float learning_rate
     }
 
     CHECKPOINTS {
-        string id PK "Unique Checkpoint ID"
-        string run_id FK "References runs.id"
-        string name "Descriptive name"
-        string adapter_type "qlora / lora / merged"
-        string dataset_version "Version tag snapshot"
-        string dataset_hash "SHA-256 fingerprint"
-        string s3_bucket "S3 bucket name"
-        string s3_key "Object key inside bucket"
-        float size_mb "Size in Megabytes"
-        float bleu_score "BLEU score"
-        float rouge_score "ROUGE-L score"
-        float perplexity "Perplexity metric"
-        datetime created_at
+        string id PK
+        string project_id FK
+        string run_id FK
+        string name
+        string adapter_type "qlora / lora / merged / fft / gguf"
+        string s3_bucket
+        string s3_key
+        float size_mb
+        float bleu_score
+        float rouge_score
+        float perplexity
     }
 
-    PLAYGROUND_LOGS {
-        string id PK "Log UUID"
-        text prompt "Evaluation prompt"
-        text base_model_response "Base model output"
-        text fine_tuned_response "Fine-tuned model output"
-        string rating "positive / negative"
-        text user_correction "Ground truth / DPO correction"
-        datetime created_at
+    DATASETS {
+        string id PK "ds_..."
+        string project_id FK
+        string name
+        string source_format "jsonl / alpaca / openai / parquet / csv / hf"
+    }
+
+    DATASET_VERSIONS {
+        string id PK
+        string dataset_id FK
+        string project_id FK
+        string version_tag
+        string file_path
+        string file_hash "SHA-256"
+        int sample_count
     }
 
     UPLOADED_DOCUMENTS {
-        string id PK "Document UUID"
-        string filename "Original file name"
-        string s3_bucket "doc-tune-raw-docs"
-        string s3_key "raw_docs/uuid.pdf"
-        int size_bytes "File size"
-        int chunk_count "Generated chunk count"
-        datetime uploaded_at
+        string id PK
+        string project_id FK
+        string filename
+        string file_hash "SHA-256"
+        string s3_bucket
+        string s3_key
+        bigint size_bytes
+        int chunk_count
+    }
+
+    DATASET_SAMPLES {
+        string id PK
+        string project_id FK
+        string document_id FK
+        text user_instruction
+        text assistant_response
+        string status "APPROVED / REJECTED / EDITED"
+    }
+
+    EVAL_BENCHMARKS {
+        string id PK
+        string checkpoint_id FK
+        string test_suite_name
+        float bleu_score
+        float rouge_l
+        float perplexity
+    }
+
+    PLAYGROUND_LOGS {
+        string id PK
+        string checkpoint_id FK
+        text prompt
+        text base_model_response
+        text tuned_model_response
+        string rating "thumbs_up / thumbs_down"
+    }
+
+    AUDIT_LOGS {
+        int id PK
+        datetime timestamp
+        string actor_name
+        string action
+        string resource_type
+        string status
+        string request_id
+    }
+
+    SYSTEM_SETTINGS {
+        string key PK
+        json value_json
+        int version
     }
 ```
 
@@ -90,7 +200,7 @@ erDiagram
 
 ## 2. MinIO S3 Bucket Hierarchy
 
-```
+```text
 MinIO Object Storage/
 ├── doc-tune-raw-docs/
 │   ├── raw_documents/company_policy_v2.pdf
@@ -115,10 +225,10 @@ MinIO Object Storage/
 
 ## 3. Embedded Vector Store Architecture (ChromaDB + SQLite/HNSW)
 
-DocTune Studio uses an in-process, zero-container vector storage engine implemented via `chromadb.PersistentClient`.
+DocTune Studio uses an in-process, zero-container vector storage engine implemented via `chromadb.PersistentClient` inside the unified runtime root (`DOCTUNE_DATA_DIR`, defaulting to `./var/`).
 
-```
-data/vectorstore/
+```text
+var/vectorstore/
 ├── chroma.sqlite3          # SQLite relational metadata (collections, documents, chunk offsets)
 └── [uuid]/                 # HNSW binary vector indices (L2/cosine dense embeddings)
     ├── data_level0.bin
@@ -132,7 +242,7 @@ data/vectorstore/
 | Parameter | Value | Purpose |
 | :--- | :--- | :--- |
 | **Persistence Engine** | SQLite + HNSW (`chromadb.PersistentClient`) | In-process relational + vector persistence |
-| **Mount Path** | `./data/vectorstore/` | Mounted on host and container `/app/data/vectorstore` |
+| **Mount Path** | `./var/vectorstore/` | Persisted via `var_data` volume at `/app/var/vectorstore` |
 | **Container Footprint** | **0 additional containers** | Runs directly within `doctune-web` / worker threads |
 | **Collection Partitioning** | `doctune_{project_id}` | Strict multi-tenant isolation per project |
 | **Dense Embedder** | `BAAI/bge-small-en-v1.5` (384-d) | Local CPU/GPU sentence embeddings |
@@ -155,4 +265,3 @@ Each indexed chunk in ChromaDB is annotated with verifiable citation metadata:
   "project_id": "default"
 }
 ```
-

@@ -70,7 +70,7 @@ Where:
   - Extracts raw text from `.pdf`, `.docx`, `.csv`, `.txt`, and `.md` files.
   - Regex PII masking filters out social security numbers, credit cards, email addresses, and API credentials.
   - Chunking applies a sliding token window (default 1,000 characters with 200 character overlap).
-  - Embeddings are generated using `BAAI/bge-small-en-v1.5` and stored in embedded ChromaDB (`data/vectorstore/`).
+  - Embeddings are generated using `BAAI/bge-small-en-v1.5` and stored in embedded ChromaDB (`var/vectorstore/`).
 
 ### Action 2: Synthetic Instruction Synthesis (Teacher LLM)
 - **Route**: `POST /api/v1/data-prep/start`

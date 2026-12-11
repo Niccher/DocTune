@@ -1,7 +1,7 @@
 site_name: DocTune Studio Documentation
 site_description: Private Document LLM Fine-Tuning Platform Engineering Documentation
 site_author: Niccher
-repo_url: https://github.com/Niccher/Fine-Tuning
+repo_url: https://github.com/Niccher/DocTune
 theme:
   name: material
   palette:

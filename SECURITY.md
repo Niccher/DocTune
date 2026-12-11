@@ -10,9 +10,9 @@ We provide security updates and patches for the following versions:
 
 | Version | Supported          | Status |
 | :------ | :----------------: | :----- |
-| `1.2.x` | :white_check_mark: | Current Active Release (Canonical `/api/v1/*`) |
-| `1.1.x` | :white_check_mark: | Critical Security & Regression Fixes Only |
-| `< 1.1` | :x:                | Unsupported — Please upgrade immediately |
+| `1.4.x` | :white_check_mark: | Current Active Release (Canonical `/api/v1/*`, `src/doctune` layout) |
+| `1.3.x` | :white_check_mark: | Critical Security & Regression Fixes Only |
+| `< 1.3` | :x:                | Unsupported — Please upgrade immediately |
 
 ---
 
@@ -49,5 +49,5 @@ DocTune Studio is engineered with built-in defenses against common LLM platform 
 
 * **Strict Credential Masking**: Hugging Face tokens (`HF_TOKEN`) and Teacher API keys are masked in UI inputs and logs, never committed to git, and never echoed back in plaintext API responses.
 * **Network & SSRF Isolation**: When running inside Docker containers, all inter-service traffic (Postgres, Redis, MinIO) traverses an isolated internal bridge network (`doctune-net`). Host remapping is strictly constrained to `host.docker.internal`.
-* **Resource Clamping (Anti-DoS)**: Hardware inputs (CPU threads, max RAM, batch size, epochs) are auto-clamped to physical host safety bounds in [`ConfigService`](web/services/config_service.py) to prevent host exhaustion.
+* **Resource Clamping (Anti-DoS)**: Hardware inputs (CPU threads, max RAM, batch size, epochs) are auto-clamped to physical host safety bounds in [`ConfigService`](src/doctune/services/config_service.py) to prevent host exhaustion.
 * **Zero Third-Party Data Transmission by Default**: Documents and synthetic pairs are processed locally unless the operator explicitly configures a commercial Teacher LLM endpoint.
