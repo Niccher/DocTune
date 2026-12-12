@@ -74,27 +74,41 @@ class AuthService:
         self._fallback_secret = secrets.token_hex(32)
         self.validate_startup_security()
 
+    @staticmethod
+    def _is_placeholder_secret(key: Optional[str]) -> bool:
+        """Return True if a secret key is missing, a known placeholder, or too short."""
+        if not key or not key.strip():
+            return True
+        cleaned = key.strip()
+        lowered = cleaned.lower()
+        if cleaned == DEFAULT_SECRET:
+            return True
+        if any(marker in lowered for marker in ("change-this", "change_me", "change-me", "replace_me")):
+            return True
+        return len(cleaned) < 24
+
     def validate_startup_security(self):
         """Refuse to start or emit critical warning if SECRET_KEY is insecure in production."""
         env = (os.environ.get("DOCTUNE_ENV") or os.environ.get("ENVIRONMENT") or "development").lower()
         key = os.environ.get("SECRET_KEY") or os.environ.get("AUTH_SECRET_KEY")
         if env == "production":
-            if not key or key.strip() == "" or key.strip() == DEFAULT_SECRET or "change-this" in key.lower():
+            if self._is_placeholder_secret(key):
                 raise RuntimeError(
                     "CRITICAL SECURITY CONFIGURATION ERROR: DOCTUNE_ENV=production requires a secure, "
-                    "random SECRET_KEY environment variable. Refusing to boot with default/missing credentials."
+                    "random SECRET_KEY environment variable (>= 24 chars, non-placeholder). "
+                    "Refusing to boot with default/missing credentials."
                 )
-        elif not key or key.strip() == DEFAULT_SECRET:
+        elif self._is_placeholder_secret(key):
             logger.warning("Running with default/temporary SECRET_KEY. Set SECRET_KEY in your .env for production.")
 
     def get_secret_key(self) -> str:
         """Retrieve persistent signing secret key from environment or settings."""
         env_secret = os.environ.get("SECRET_KEY") or os.environ.get("AUTH_SECRET_KEY")
-        if env_secret and env_secret.strip() and "change-this" not in env_secret.lower():
+        if env_secret and not self._is_placeholder_secret(env_secret):
             return env_secret.strip()
         cfg = config_service.get_auth_config()
         key = cfg.get("secret_key")
-        if key and key.strip() and key != DEFAULT_SECRET:
+        if key and not self._is_placeholder_secret(key):
             return key.strip()
         return self._fallback_secret
 

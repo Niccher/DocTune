@@ -258,14 +258,24 @@ if [ ! -f ".env" ]; then
         || err ".env missing and no .env.example found — cannot continue"
 fi
 
+# Generate traceable, URL-safe, cryptographically strong secrets:
+#   <container_name>_<YYYY_MM_DD>_<random_hex>
+# Uses 16 bytes (32 hex chars / 128-bit entropy) for service passwords
+# and 24 bytes (48 hex chars / 192-bit entropy) for application SECRET_KEY.
 gen_secret() {
+    local PREFIX="${1:-doctune}"
+    local HEX_BYTES="${2:-16}"
+    local DATE_STAMP
+    DATE_STAMP="$(date +%Y_%m_%d)"
+    local RAND_HEX
     if command -v openssl &>/dev/null; then
-        openssl rand -hex 24
+        RAND_HEX="$(openssl rand -hex "$HEX_BYTES")"
     elif command -v python3 &>/dev/null; then
-        python3 -c "import secrets; print(secrets.token_hex(24))"
+        RAND_HEX="$(python3 -c "import secrets; print(secrets.token_hex($HEX_BYTES))")"
     else
         err "Neither openssl nor python3 is available to generate random secrets."
     fi
+    printf '%s_%s_%s\n' "$PREFIX" "$DATE_STAMP" "$RAND_HEX"
 }
 
 get_env() {
@@ -353,9 +363,9 @@ is_placeholder_secret() {
 # Bootstrap strong random secrets on first run or if placeholder values remain
 SECRET_KEY_VAL="$(get_env SECRET_KEY)"
 if is_placeholder_secret "$SECRET_KEY_VAL"; then
-    SECRET_KEY_VAL="$(gen_secret)"
+    SECRET_KEY_VAL="$(gen_secret doctune_web 24)"
     set_env "SECRET_KEY" "$SECRET_KEY_VAL"
-    log "Generated strong random SECRET_KEY in .env"
+    log "Generated dynamic SECRET_KEY (doctune_web_YYYY_MM_DD_<hex>) in .env"
 fi
 
 POSTGRES_USER_VAL="$(get_env POSTGRES_USER)"
@@ -364,32 +374,32 @@ POSTGRES_DB_VAL="$(get_env POSTGRES_DB)"
 [ -z "$POSTGRES_DB_VAL" ] && POSTGRES_DB_VAL="doctune_studio"
 POSTGRES_PASSWORD_VAL="$(get_env POSTGRES_PASSWORD)"
 if is_placeholder_secret "$POSTGRES_PASSWORD_VAL"; then
-    POSTGRES_PASSWORD_VAL="$(gen_secret)"
+    POSTGRES_PASSWORD_VAL="$(gen_secret doctune_postgres 16)"
     set_env "POSTGRES_PASSWORD" "$POSTGRES_PASSWORD_VAL"
     set_env "DATABASE_URL" "postgresql+asyncpg://${POSTGRES_USER_VAL}:${POSTGRES_PASSWORD_VAL}@postgres:5432/${POSTGRES_DB_VAL}"
     set_env "DATABASE_URL_SYNC" "postgresql+psycopg2://${POSTGRES_USER_VAL}:${POSTGRES_PASSWORD_VAL}@postgres:5432/${POSTGRES_DB_VAL}"
-    log "Generated strong random POSTGRES_PASSWORD in .env"
+    log "Generated dynamic POSTGRES_PASSWORD (doctune_postgres_YYYY_MM_DD_<hex>) in .env"
 fi
 
 REDIS_PASSWORD_VAL="$(get_env REDIS_PASSWORD)"
 if is_placeholder_secret "$REDIS_PASSWORD_VAL"; then
-    REDIS_PASSWORD_VAL="$(gen_secret)"
+    REDIS_PASSWORD_VAL="$(gen_secret doctune_redis 16)"
     set_env "REDIS_PASSWORD" "$REDIS_PASSWORD_VAL"
     set_env "REDIS_URL" "redis://:${REDIS_PASSWORD_VAL}@redis:6379/0"
     set_env "CELERY_BROKER_URL" "redis://:${REDIS_PASSWORD_VAL}@redis:6379/0"
     set_env "CELERY_RESULT_BACKEND" "redis://:${REDIS_PASSWORD_VAL}@redis:6379/0"
-    log "Generated strong random REDIS_PASSWORD in .env"
+    log "Generated dynamic REDIS_PASSWORD (doctune_redis_YYYY_MM_DD_<hex>) in .env"
 fi
 
 MINIO_ROOT_USER_VAL="$(get_env MINIO_ROOT_USER)"
 [ -z "$MINIO_ROOT_USER_VAL" ] && MINIO_ROOT_USER_VAL="minioadmin"
 MINIO_ROOT_PASSWORD_VAL="$(get_env MINIO_ROOT_PASSWORD)"
 if is_placeholder_secret "$MINIO_ROOT_PASSWORD_VAL"; then
-    MINIO_ROOT_PASSWORD_VAL="$(gen_secret)"
+    MINIO_ROOT_PASSWORD_VAL="$(gen_secret doctune_minio 16)"
     set_env "MINIO_ROOT_PASSWORD" "$MINIO_ROOT_PASSWORD_VAL"
     set_env "S3_ACCESS_KEY" "$MINIO_ROOT_USER_VAL"
     set_env "S3_SECRET_KEY" "$MINIO_ROOT_PASSWORD_VAL"
-    log "Generated strong random MINIO_ROOT_PASSWORD in .env"
+    log "Generated dynamic MINIO_ROOT_PASSWORD (doctune_minio_YYYY_MM_DD_<hex>) in .env"
 fi
 
 WEB_PORT="$(get_env WEB_PORT)"

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-12
+
+### Security & Multi-Tenant Hardening
+- **Fail-Closed `SECRET_KEY` Validation (`src/doctune/services/auth_service.py`)**: Reject `.env.example` `CHANGE_ME_*` placeholders and secrets shorter than 24 characters in `DOCTUNE_ENV=production` mode.
+- **Project-Scoped Document Uploads & RAG Indexing (`data_prep.py`, `rag_service.py`)**: Scope uploaded document IDs, MinIO S3 keys (`{project_id}/{filename}`), local raw upload directories, and RAG index status/builds by `project_id` to prevent cross-tenant overwrites or metadata leakage.
+- **Dynamic Traceable Secret Generation (`scripts/deploy.sh`)**: Bootstrap `.env` secrets (`chmod 600`) using `<container_name>_<YYYY_MM_DD>_<random_hex>` (128-bit entropy for PostgreSQL/Redis/MinIO; 192-bit for `SECRET_KEY`).
+
+### Infrastructure & Documentation
+- **Horizontal Celery Worker Scaling (`docker-compose.yml`)**: Removed hardcoded `container_name` on `celery_worker` to support `docker compose up -d --scale celery_worker=N`.
+- **Production Documentation Overhaul**: Documented small-group (~1–20 users) to 100+ Docker scaling roadmap, local `Q4_K_M` GGUF quantization trade-offs vs. larger models and opt-in frontier cloud APIs, `.env.example` key hygiene, data governance / multi-tenant privacy, and `git clone` vs. GitHub Release `.zip` distribution.
+
 ## [1.4.0] - 2026-11-15
 
 ### Added

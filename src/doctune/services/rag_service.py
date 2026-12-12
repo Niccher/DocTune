@@ -12,6 +12,7 @@ import logging
 from pathlib import Path
 from typing import List, Dict, Any, Tuple, Optional
 
+from doctune.core.paths import safe_resolve
 from doctune.pipeline.common import PROJECT_ROOT, RAW_DOCS_DIR
 from doctune.pipeline.rag.chunker import DocumentChunker, TextChunk
 from doctune.pipeline.rag.chroma_store import chroma_store
@@ -31,16 +32,37 @@ class RAGService:
         self.retriever = rag_retriever
         self._indexing_state: Dict[str, Dict[str, Any]] = {}
 
-    def get_index_status(self, project_id: Optional[str] = "proj_default") -> Dict[str, Any]:
-        """Return status, chunk counts, and readiness for a project's vector store."""
-        stats = self.store.get_stats(project_id)
+    @staticmethod
+    def _project_docs_dir(project_id: Optional[str] = "proj_default") -> Path:
+        """Resolve the project-isolated raw documents directory without allowing traversal."""
+        pid = (project_id or "proj_default").strip()
+        if not pid or pid == "proj_default":
+            return RAW_DOCS_DIR
+        return safe_resolve(RAW_DOCS_DIR, pid)
 
-        # Count raw documents available on disk or DB
+    def get_index_status(self, project_id: Optional[str] = "proj_default") -> Dict[str, Any]:
+        """Return status, chunk counts, and readiness scoped strictly to a project's documents."""
+        pid = project_id or "proj_default"
+        stats = self.store.get_stats(pid)
+
+        # Count raw documents scoped to this project (disk dir + DB fallback)
         raw_files = []
-        if RAW_DOCS_DIR.exists():
+        project_dir = self._project_docs_dir(pid)
+        if project_dir.exists():
             for pat in ["*.pdf", "*.docx", "*.csv", "*.txt", "*.md"]:
-                raw_files.extend(RAW_DOCS_DIR.glob(pat))
+                raw_files.extend(project_dir.glob(pat))
         doc_count = len(set(raw_files))
+
+        if doc_count == 0 and SessionLocal:
+            db = None
+            try:
+                db = SessionLocal()
+                doc_count = db.query(UploadedDocument).filter(UploadedDocument.project_id == pid).count()
+            except Exception:
+                pass
+            finally:
+                if db:
+                    db.close()
 
         stats["total_documents_on_disk"] = doc_count
         stats["is_indexed"] = stats["total_chunks"] > 0
@@ -157,7 +179,7 @@ class RAGService:
         and upsert into the project's embedded ChromaDB collection.
         Automatically snapshots chunks to MinIO and registers in Dataset Version catalog.
         """
-        target_dir = docs_dir or RAW_DOCS_DIR
+        target_dir = docs_dir or self._project_docs_dir(project_id)
         target_dir.mkdir(parents=True, exist_ok=True)
 
         # Sync from MinIO S3 if available

@@ -161,3 +161,22 @@ DocTune uses the standard AWS S3 API (`boto3`). Google Cloud Storage provides na
    S3_BUCKET_CHECKPOINTS=my-gcp-checkpoints-bucket
    ```
 The application will immediately stream checkpoints directly into your native Google Cloud Storage bucket without requiring any code changes!
+
+---
+
+## 5. Scaling Roadmap via Docker (1–20 Users → 100+ Users)
+
+DocTune Studio is sized out of the box for **family or small private teams (~1–20 users)** on a single machine, and scales cleanly in three tiers as user count and document volume grow:
+
+| Tier | Target Audience | Docker & Infrastructure Strategy |
+| :--- | :--- | :--- |
+| **Tier 1 — Default** | **1–20 users** (family / hobby / small team) | Single host running `docker-compose.yml` (`web`, 1× `celery_worker`, `celery_beat`, `postgres`, `redis`, `minio`), embedded ChromaDB (`./var/vectorstore/`), local `Q4_K_M` GGUF inference. |
+| **Tier 2 — Vertical Scaling** | **20–100 users** (growing team) | Move to a larger VM/server, raise `.env` resource ceilings (`WEB_MEM_LIMIT`, `WEB_CPUS`, `WORKER_MEM_LIMIT`, `POSTGRES_MEM_LIMIT`), enable NVIDIA GPU acceleration (`docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d`), and place a TLS reverse proxy (Nginx / Caddy) in front of `doctune-web`. |
+| **Tier 3 — Horizontal Scaling** | **100+ users** (multi-team / org) | Scale stateless ML workers horizontally (`docker compose -f docker-compose.yml up -d --scale celery_worker=3` — supported because `celery_worker` has no hardcoded `container_name`), externalize PostgreSQL (Cloud SQL / RDS + PgBouncer), swap MinIO for managed S3/GCS, and migrate embedded SQLite ChromaDB to client-server Chroma / `pgvector` before running multiple `web` replicas behind a load balancer. |
+
+---
+
+## 6. Release Distribution: `git clone` vs. GitHub Release ZIPs
+
+- **Recommended (`git clone`)**: Best for operators and contributors who want easy upgrades (`git pull`), `scripts/deploy.sh` commit-SHA tracking, and `dev` branching.
+- **Pinned Source Archives (GitHub Releases)**: Every verified release merged from `dev` → `main` is tagged with an annotated semantic version tag (e.g., `v1.4.1`). GitHub automatically publishes downloadable `.zip` and `.tar.gz` archives for every tag so users without Git can deploy a verified snapshot.

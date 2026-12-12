@@ -144,7 +144,7 @@ services:
     networks:
       - doctune-net
 
-  # ── 5. Celery ML Fine-Tuning Worker ─────────────────────────────────────────
+  # ── 5. Celery ML Fine-Tuning Worker (horizontally scalable via --scale) ────
   celery_worker:
     build:
       context: .
@@ -152,7 +152,6 @@ services:
       args:
         TARGET_DEVICE: ${TARGET_DEVICE:-auto}
     image: doctune-celery-worker:${DOCTUNE_IMAGE_TAG:-local}
-    container_name: doctune-celery-worker
     restart: unless-stopped
     mem_limit: ${WORKER_MEM_LIMIT:-12g}
     cpus: ${WORKER_CPUS:-4.0}

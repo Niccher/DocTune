@@ -18,7 +18,9 @@ from sqlalchemy.orm import Session
 
 logger = logging.getLogger("doctune.data_prep")
 
+from doctune.core.paths import safe_resolve
 from doctune.pipeline.common import PROJECT_ROOT, RAW_DOCS_DIR, DEFAULT_JSONL
+from doctune.web.routers.auth import get_project_id
 from doctune.web.state import state, JobType
 from doctune.services.process_manager import process_mgr
 from doctune.services.config_service import config_service
@@ -347,7 +349,12 @@ async def upload_documents(request: Request, files: List[UploadFile] = File(...)
                 )
                 continue
 
-            dest = RAW_DOCS_DIR / clean_filename
+            project_id = get_project_id(request)
+            if project_id and project_id != "proj_default":
+                dest = safe_resolve(RAW_DOCS_DIR, project_id, clean_filename)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                dest = safe_resolve(RAW_DOCS_DIR, clean_filename)
             hasher = hashlib.sha256()
 
             try:
@@ -373,19 +380,31 @@ async def upload_documents(request: Request, files: List[UploadFile] = File(...)
             file_size = dest.stat().st_size
             uploaded.append(clean_filename)
 
-            # Object storage upload (MinIO S3 or transparent .storage fallback)
+            # Object storage upload (MinIO S3 or transparent .storage fallback), scoped by project_id
             s3_bucket = storage_service.bucket_docs
-            s3_key = clean_filename
+            s3_key = (
+                clean_filename
+                if not project_id or project_id == "proj_default"
+                else f"{project_id}/{clean_filename}"
+            )
             try:
                 storage_service.upload_file(dest, s3_bucket, s3_key)
             except Exception as se:
                 logger.warning("MinIO S3 upload notice for %s: %s", clean_filename, se)
 
-            # PostgreSQL metadata record
+            # PostgreSQL metadata record (project-scoped to prevent cross-tenant collisions)
             if db:
                 try:
-                    doc_id = f"doc_{file_hash[:16]}"
-                    existing = db.query(UploadedDocument).filter(UploadedDocument.id == doc_id).first()
+                    doc_id = (
+                        f"doc_{file_hash[:16]}"
+                        if not project_id or project_id == "proj_default"
+                        else f"doc_{project_id}_{file_hash[:16]}"
+                    )
+                    existing = (
+                        db.query(UploadedDocument)
+                        .filter(UploadedDocument.id == doc_id, UploadedDocument.project_id == project_id)
+                        .first()
+                    )
                     if existing:
                         existing.filename = clean_filename
                         existing.disk_path = str(dest)
@@ -396,6 +415,7 @@ async def upload_documents(request: Request, files: List[UploadFile] = File(...)
                     else:
                         doc_rec = UploadedDocument(
                             id=doc_id,
+                            project_id=project_id,
                             filename=clean_filename,
                             disk_path=str(dest),
                             file_hash=file_hash,

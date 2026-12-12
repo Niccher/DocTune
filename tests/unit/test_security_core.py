@@ -365,3 +365,50 @@ class TestTemplateHardening:
         assert "data-model-id=" in models_html
         assert "onclick=\"setDefaultModel(" not in models_html
         assert "onclick=\"downloadModel(" not in models_html
+
+
+# ── 6. Production Secret Validation & Multi-Tenant RAG Isolation ─────────────
+
+
+class TestProductionHardeningAndMultiTenancy:
+    def test_production_rejects_env_example_change_me_and_short_secrets(self, monkeypatch):
+        from doctune.services.auth_service import AuthService
+
+        monkeypatch.setenv("DOCTUNE_ENV", "production")
+        monkeypatch.setenv("SECRET_KEY", "CHANGE_ME_GENERATE_WITH_OPENSSL_RAND_HEX_24")
+        with pytest.raises(RuntimeError, match="CRITICAL SECURITY CONFIGURATION ERROR"):
+            AuthService().validate_startup_security()
+
+        monkeypatch.setenv("SECRET_KEY", "too_short_123")
+        with pytest.raises(RuntimeError, match="CRITICAL SECURITY CONFIGURATION ERROR"):
+            AuthService().validate_startup_security()
+
+    def test_production_accepts_structured_dynamic_container_secret(self, monkeypatch):
+        from doctune.services.auth_service import AuthService
+
+        monkeypatch.setenv("DOCTUNE_ENV", "production")
+        monkeypatch.setenv("SECRET_KEY", "doctune_web_2026_12_12_" + "a1b2c3d4" * 6)
+        svc = AuthService()
+        assert svc.get_secret_key().startswith("doctune_web_2026_12_12_")
+
+    def test_rag_index_status_isolates_document_counts_per_project(self, tmp_path, monkeypatch):
+        import doctune.services.rag_service as rag_mod
+
+        raw_root = tmp_path / "raw_documents"
+        raw_root.mkdir(parents=True)
+        (raw_root / "default_doc.txt").write_text("default tenant doc", encoding="utf-8")
+        alpha_dir = raw_root / "proj_alpha"
+        alpha_dir.mkdir(parents=True)
+        (alpha_dir / "alpha_secret.pdf").write_text("alpha tenant doc", encoding="utf-8")
+        (alpha_dir / "alpha_notes.md").write_text("alpha notes", encoding="utf-8")
+        beta_dir = raw_root / "proj_beta"
+        beta_dir.mkdir(parents=True)
+
+        monkeypatch.setattr(rag_mod, "RAW_DOCS_DIR", raw_root)
+        monkeypatch.setattr(rag_mod, "SessionLocal", None)
+
+        svc = rag_mod.RAGService()
+        with patch.object(svc.store, "get_stats", return_value={"total_chunks": 0, "collection_name": "test"}):
+            assert svc.get_index_status("proj_default")["total_documents_on_disk"] == 1
+            assert svc.get_index_status("proj_alpha")["total_documents_on_disk"] == 2
+            assert svc.get_index_status("proj_beta")["total_documents_on_disk"] == 0
